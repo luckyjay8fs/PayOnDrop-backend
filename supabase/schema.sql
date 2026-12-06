@@ -3,6 +3,31 @@
 
 create extension if not exists pgcrypto;
 
+-- Seller profiles (auto-created on first login / dashboard visit)
+create table if not exists public.sellers (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text,
+  phone text,
+  created_at timestamptz not null default now()
+);
+
+alter table public.sellers enable row level security;
+
+drop policy if exists "Sellers can view own profile" on public.sellers;
+create policy "Sellers can view own profile"
+  on public.sellers for select to authenticated
+  using (auth.uid() = id);
+
+drop policy if exists "Sellers can create own profile" on public.sellers;
+create policy "Sellers can create own profile"
+  on public.sellers for insert to authenticated
+  with check (auth.uid() = id);
+
+drop policy if exists "Sellers can update own profile" on public.sellers;
+create policy "Sellers can update own profile"
+  on public.sellers for update to authenticated
+  using (auth.uid() = id) with check (auth.uid() = id);
+
 create table if not exists public.orders (
   id uuid primary key default gen_random_uuid(),
   short_code text not null unique,
