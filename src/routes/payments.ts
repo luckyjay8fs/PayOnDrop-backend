@@ -5,6 +5,7 @@ import { formatOrderNumber, normalizeKenyanPhone } from "../lib/escrow.js";
 import { hashPin } from "../lib/pin.js";
 import { createSupabaseClient } from "../lib/supabase.js";
 import { sendBuyerPinSms, sendSms } from "../services/sms.js";
+import { resolveRegisteredUserEmail, sendEmail } from "../services/email.js";
 import type { Order, PaymentMethod } from "../types/order.js";
 
 interface StkPushBody {
@@ -235,6 +236,29 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
       console.log(
         `[PayOnDrop Mock SMS -> Seller ${sellerPhone ?? "unknown"}] PayOnDrop: Payment secured in escrow for Order #${finalOrder.short_code} (KES ${Number(finalOrder.item_price)}). You may now dispatch your order using your chosen delivery method.`
       );
+    }
+
+    const orderNo = formatOrderNumber(finalOrder.short_code);
+    const [sellerEmail, registeredBuyerEmail] = await Promise.all([
+      resolveRegisteredUserEmail(finalOrder.seller_id),
+      resolveRegisteredUserEmail(finalOrder.buyer_id),
+    ]);
+    const buyerEmail = body.buyer_email?.trim() || registeredBuyerEmail;
+
+    if (sellerEmail) {
+      await sendEmail({
+        to: sellerEmail,
+        subject: `Payment Secured in Escrow — Order ${orderNo}`,
+        text: `PayOnDrop: Payment of KES ${Number(finalOrder.item_price)} is secured in escrow for Order ${orderNo} (${finalOrder.item_name}). You may now dispatch the order using your chosen delivery method from your dashboard.`,
+      });
+    }
+
+    if (buyerEmail) {
+      await sendEmail({
+        to: buyerEmail,
+        subject: `Release PIN & Escrow Receipt — Order ${orderNo}`,
+        text: `PayOnDrop: Funds for Order ${orderNo} (${finalOrder.item_name}) are held safely in escrow. Your 4-digit Release PIN is ${releasePin}. Share this PIN ONLY after receiving and inspecting your order.`,
+      });
     }
 
     await supabase.rpc("log_order_event", {

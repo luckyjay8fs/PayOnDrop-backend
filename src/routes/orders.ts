@@ -13,6 +13,7 @@ import {
 } from "../lib/supabase.js";
 import { triggerAutomatedSplitPayout } from "../services/payout.js";
 import { sendRiderDispatchSms, sendSms } from "../services/sms.js";
+import { resolveRegisteredUserEmail, sendEmail } from "../services/email.js";
 import type { FeePayer, Order, OrderItem } from "../types/order.js";
 
 export const ordersRouter = Router();
@@ -485,6 +486,27 @@ ordersRouter.post("/reject", async (req, res) => {
       },
     });
 
+    const [sellerEmail, buyerEmail] = await Promise.all([
+      resolveRegisteredUserEmail(finalOrder.seller_id),
+      resolveRegisteredUserEmail(finalOrder.buyer_id),
+    ]);
+
+    if (sellerEmail) {
+      await sendEmail({
+        to: sellerEmail,
+        subject: `Order Rejected on Delivery — Order ${orderNo}`,
+        text: sellerAlert,
+      });
+    }
+
+    if (buyerEmail) {
+      await sendEmail({
+        to: buyerEmail,
+        subject: `Order Rejected & Refund Initiated — Order ${orderNo}`,
+        text: `PayOnDrop: Order ${orderNo} (${finalOrder.item_name}) was marked as rejected on delivery. Your Item Price (KES ${refundAmount}) is being refunded to your original ${paymentMethod} payment method. ${resolutionPreference === "request_replacement" ? "We have notified the seller that you requested a replacement item (new delivery fee + 0.8% protection fee apply)." : "Please return the rejected order to the delivery contact/seller."}`,
+      });
+    }
+
     res.json({
       ok: true,
       refund_method: paymentMethod,
@@ -551,6 +573,28 @@ ordersRouter.post("/not-received", async (req, res) => {
       );
     } else if (sellerPhone) {
       await sendSms(sellerPhone, sellerAlert);
+    }
+
+    const orderNo = formatOrderNumber(typedOrder.short_code);
+    const [sellerEmail, buyerEmail] = await Promise.all([
+      resolveRegisteredUserEmail(typedOrder.seller_id),
+      resolveRegisteredUserEmail(typedOrder.buyer_id),
+    ]);
+
+    if (sellerEmail) {
+      await sendEmail({
+        to: sellerEmail,
+        subject: `Action Required: Order ${orderNo} Not Delivered (12h Grace)`,
+        text: sellerAlert,
+      });
+    }
+
+    if (buyerEmail) {
+      await sendEmail({
+        to: buyerEmail,
+        subject: `12-Hour Seller Grace Period Started — Order ${orderNo}`,
+        text: `PayOnDrop: You reported Order ${orderNo} (${typedOrder.item_name}) as not delivered. Auto-release is paused for 12 hours. If the seller does not complete delivery within 12 hours, your Item Price + Delivery Fee will be refunded automatically to your original payment method.`,
+      });
     }
 
     res.json({
