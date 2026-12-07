@@ -9,6 +9,7 @@ export type OrderStatus =
   | "dispatched"
   | "completed"
   | "rejected"
+  | "replacement_pending"
   | "not_received"
   | "refunded"
   | "expired";

@@ -343,6 +343,85 @@ ordersRouter.post("/reject", async (req, res) => {
       buyerUserId = userData.user?.id ?? null;
     }
 
+    if (resolutionPreference === "request_replacement") {
+      const { data: replacementOrder, error: replaceError } = await supabase.rpc(
+        "request_replacement_on_delivery",
+        {
+          p_short_code: shortCode,
+          p_rejection_reason: reason,
+        }
+      );
+
+      if (replaceError || !replacementOrder) {
+        res.status(400).json({
+          error:
+            replaceError?.message ??
+            "Failed to request replacement on delivery.",
+        });
+        return;
+      }
+
+      const finalOrder = replacementOrder as Order;
+      const serviceClient = createServiceRoleClient();
+      const { data: sellerProfile } = await serviceClient
+        .from("profiles")
+        .select("mpesa_phone")
+        .eq("id", finalOrder.seller_id)
+        .maybeSingle();
+
+      const sellerPhone =
+        (sellerProfile as { mpesa_phone?: string | null } | null)?.mpesa_phone ??
+        null;
+      const orderNo = formatOrderNumber(finalOrder.short_code);
+      const sellerAlert = `PayOnDrop: Buyer rejected Order ${orderNo} on delivery (Reason: ${reason}) and requested a replacement item. Item Price stays held in escrow; buyer will pay a new Delivery Fee to reactivate ${orderNo} for dispatch.`;
+
+      if (env.useMockGateway || !env.atApiKey) {
+        console.log(
+          `[PayOnDrop Mock SMS -> Seller ${sellerPhone ? `+${sellerPhone}` : finalOrder.seller_id}] ${sellerAlert}`
+        );
+      } else if (sellerPhone) {
+        await sendSms(sellerPhone, sellerAlert);
+      }
+
+      await serviceClient.rpc("log_order_event", {
+        p_order_id: finalOrder.id,
+        p_event_type: "seller_notified_rejected",
+        p_metadata: {
+          order_number: orderNo,
+          seller_phone: sellerPhone,
+          resolution_preference: resolutionPreference,
+        },
+      });
+
+      const [sellerEmail, buyerEmail] = await Promise.all([
+        resolveRegisteredUserEmail(finalOrder.seller_id),
+        resolveRegisteredUserEmail(finalOrder.buyer_id),
+      ]);
+
+      if (sellerEmail) {
+        await sendEmail({
+          to: sellerEmail,
+          subject: `Replacement Requested — Order ${orderNo}`,
+          text: sellerAlert,
+        });
+      }
+
+      if (buyerEmail) {
+        await sendEmail({
+          to: buyerEmail,
+          subject: `Replacement Delivery Fee Required — Order ${orderNo}`,
+          text: `PayOnDrop: Your Item Price (KES ${Number(finalOrder.item_price)}) remains safely held in escrow for Order ${orderNo}. Open your order link and pay the new Delivery Fee to reactivate delivery for your replacement item.`,
+        });
+      }
+
+      res.json({
+        ok: true,
+        resolution_preference: resolutionPreference,
+        order: finalOrder,
+      });
+      return;
+    }
+
     const { data: rejectedOrder, error } = await supabase.rpc(
       "reject_order_at_gate",
       {
@@ -462,11 +541,7 @@ ordersRouter.post("/reject", async (req, res) => {
       (sellerProfile as { mpesa_phone?: string | null } | null)?.mpesa_phone ??
       null;
     const orderNo = formatOrderNumber(finalOrder.short_code);
-    const nextStepText =
-      resolutionPreference === "request_replacement"
-        ? "Buyer requested a replacement item (send a new link with new delivery fee + 0.8% protection fee) after returning the rejected order."
-        : "Buyer opted for a refund only; arrange return of the rejected order.";
-    const sellerAlert = `PayOnDrop: Buyer rejected Order ${orderNo} on delivery (Reason: ${reason}). Item Price refunded to buyer; Delivery Fee credited to your wallet. ${nextStepText}`;
+    const sellerAlert = `PayOnDrop: Buyer rejected Order ${orderNo} on delivery (Reason: ${reason}). Item Price refunded to buyer; Delivery Fee credited to your wallet. Buyer opted for a refund only; arrange return of the rejected order.`;
 
     if (env.useMockGateway || !env.atApiKey) {
       console.log(
@@ -503,7 +578,7 @@ ordersRouter.post("/reject", async (req, res) => {
       await sendEmail({
         to: buyerEmail,
         subject: `Order Rejected & Refund Initiated — Order ${orderNo}`,
-        text: `PayOnDrop: Order ${orderNo} (${finalOrder.item_name}) was marked as rejected on delivery. Your Item Price (KES ${refundAmount}) is being refunded to your original ${paymentMethod} payment method. ${resolutionPreference === "request_replacement" ? "We have notified the seller that you requested a replacement item (new delivery fee + 0.8% protection fee apply)." : "Please return the rejected order to the delivery contact/seller."}`,
+        text: `PayOnDrop: Order ${orderNo} (${finalOrder.item_name}) was marked as rejected on delivery. Your Item Price (KES ${refundAmount}) is being refunded to your original ${paymentMethod} payment method. Please return the rejected order to the delivery contact/seller.`,
       });
     }
 

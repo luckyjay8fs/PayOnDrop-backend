@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { getBackendEnv } from "../config/env.js";
-import { formatOrderNumber, normalizeKenyanPhone } from "../lib/escrow.js";
+import {
+  calculateKopoKopoCollectionFee,
+  formatOrderNumber,
+  normalizeKenyanPhone,
+} from "../lib/escrow.js";
 import { hashPin } from "../lib/pin.js";
 import { createSupabaseClient } from "../lib/supabase.js";
 import { sendBuyerPinSms, sendSms } from "../services/sms.js";
@@ -298,3 +302,218 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
 
 paymentsRouter.post("/kopokopo/stk-push", handleKopoKopoStkPush);
 paymentsRouter.post("/stk-push", handleKopoKopoStkPush);
+
+paymentsRouter.post(
+  "/replacement-delivery",
+  async (req: Request, res: Response) => {
+    try {
+      const env = getBackendEnv();
+      if (!env.isSupabaseConfigured) {
+        res.status(500).json({ error: "Supabase is not configured." });
+        return;
+      }
+
+      const body = (req.body ?? {}) as StkPushBody;
+      const shortCode = body.short_code?.trim();
+      const normalizedPhone = body.buyer_phone
+        ? normalizeKenyanPhone(body.buyer_phone)
+        : null;
+      const paymentMethod: PaymentMethod =
+        body.payment_method === "airtel_money"
+          ? "airtel_money"
+          : body.payment_method === "card"
+            ? "card"
+            : "mpesa";
+
+      if (!shortCode) {
+        res.status(400).json({ error: "Missing order short_code." });
+        return;
+      }
+      if (!normalizedPhone) {
+        res.status(400).json({
+          error: "Invalid phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
+        });
+        return;
+      }
+      if (paymentMethod === "card") {
+        if (!body.cardholder_name?.trim() || !body.buyer_email?.trim()) {
+          res.status(400).json({
+            error:
+              "Cardholder full name and email are required for card checkout.",
+          });
+          return;
+        }
+      }
+
+      const supabase = createSupabaseClient();
+      const { data: order, error: fetchError } = await supabase
+        .from("orders")
+        .select("*")
+        .eq("short_code", shortCode)
+        .maybeSingle();
+
+      if (fetchError || !order) {
+        res.status(404).json({ error: "Escrow order not found." });
+        return;
+      }
+
+      const typedOrder = order as Order;
+      if (typedOrder.status !== "replacement_pending") {
+        res.status(409).json({
+          error: "This order is not awaiting a replacement delivery fee.",
+        });
+        return;
+      }
+
+      const deliveryFeeKes = Math.max(0, Number(typedOrder.delivery_fee));
+      const extraGatewayFee = calculateKopoKopoCollectionFee(deliveryFeeKes);
+      const totalReplacementCharge = deliveryFeeKes + extraGatewayFee;
+
+      const useMock =
+        env.useMockGateway ||
+        !env.kopoKopoClientId ||
+        !env.kopoKopoClientSecret ||
+        !env.kopoKopoTillNumber;
+
+      let kopoKopoRef: string;
+      const orderNo = formatOrderNumber(typedOrder.short_code);
+
+      if (!useMock) {
+        const tokenRes = await fetch(`${env.kopoKopoBaseUrl}/oauth/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_id: env.kopoKopoClientId,
+            client_secret: env.kopoKopoClientSecret,
+            grant_type: "client_credentials",
+          }).toString(),
+        });
+        const tokenData = (await tokenRes.json()) as { access_token?: string };
+        if (!tokenRes.ok || !tokenData.access_token) {
+          res.status(502).json({ error: "Kopo Kopo authentication failed." });
+          return;
+        }
+
+        const stkRes = await fetch(
+          `${env.kopoKopoBaseUrl}/api/v1/incoming_payments`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${tokenData.access_token}`,
+            },
+            body: JSON.stringify({
+              payment_channel: resolvePaymentChannel(paymentMethod),
+              till_number: env.kopoKopoTillNumber,
+              subscriber: { phone_number: `+${normalizedPhone}` },
+              amount: { currency: "KES", value: totalReplacementCharge },
+              metadata: {
+                short_code: typedOrder.short_code,
+                order_id: typedOrder.id,
+                order_number: orderNo,
+                type: "replacement_delivery",
+              },
+            }),
+          }
+        );
+
+        if (!stkRes.ok) {
+          const errBody = await stkRes.text();
+          res.status(502).json({
+            error: `Kopo Kopo payment failed: ${errBody || stkRes.statusText}`,
+          });
+          return;
+        }
+
+        kopoKopoRef =
+          stkRes.headers.get("location")?.split("/").pop() ??
+          `K2REP-${typedOrder.short_code.toUpperCase()}`;
+      } else {
+        kopoKopoRef = `K2REPMOCK-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      }
+
+      const releasePin = crypto.randomInt(1000, 10000).toString();
+      const pinHash = hashPin(releasePin);
+
+      const { data: updatedOrder, error: rpcError } = await supabase.rpc(
+        "pay_replacement_delivery",
+        {
+          p_short_code: typedOrder.short_code,
+          p_buyer_phone: normalizedPhone,
+          p_pin_hash: pinHash,
+          p_payment_method: paymentMethod,
+          p_payment_reference: kopoKopoRef,
+          p_gateway_fee: extraGatewayFee,
+        }
+      );
+
+      if (rpcError || !updatedOrder) {
+        res.status(500).json({
+          error:
+            rpcError?.message ?? "Failed to reactivate order for replacement.",
+        });
+        return;
+      }
+
+      const finalOrder = updatedOrder as Order;
+      const buyerSms = await sendBuyerPinSms({
+        buyerPhone: normalizedPhone,
+        itemName: finalOrder.item_name,
+        shortCode: finalOrder.short_code,
+        releasePin,
+      });
+
+      const { data: sellerProfile } = await supabase
+        .from("profiles")
+        .select("mpesa_phone")
+        .eq("id", finalOrder.seller_id)
+        .maybeSingle();
+
+      const sellerPhone =
+        (sellerProfile as { mpesa_phone?: string | null } | null)?.mpesa_phone ??
+        null;
+      const sellerMsg = `PayOnDrop: Replacement delivery fee (KES ${deliveryFeeKes}) paid for Order ${orderNo}. You may now dispatch the replacement item from your dashboard.`;
+
+      if (sellerPhone) {
+        await sendSms(sellerPhone, sellerMsg);
+      }
+
+      const [sellerEmail, registeredBuyerEmail] = await Promise.all([
+        resolveRegisteredUserEmail(finalOrder.seller_id),
+        resolveRegisteredUserEmail(finalOrder.buyer_id),
+      ]);
+      const buyerEmail = body.buyer_email?.trim() || registeredBuyerEmail;
+
+      if (sellerEmail) {
+        await sendEmail({
+          to: sellerEmail,
+          subject: `Replacement Delivery Fee Paid — Order ${orderNo}`,
+          text: sellerMsg,
+        });
+      }
+
+      if (buyerEmail) {
+        await sendEmail({
+          to: buyerEmail,
+          subject: `New Release PIN for Replacement — Order ${orderNo}`,
+          text: `PayOnDrop: Replacement delivery fee received for Order ${orderNo}. Your new 4-digit Release PIN is ${releasePin}. Share this PIN ONLY after receiving and inspecting your replacement order.`,
+        });
+      }
+
+      res.json({
+        ok: true,
+        mode: useMock ? "mock" : "live",
+        ...(useMock ? { test_pin: releasePin } : {}),
+        sms: buyerSms,
+        order: finalOrder,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Unexpected error processing replacement delivery fee.",
+      });
+    }
+  }
+);

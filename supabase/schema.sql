@@ -53,6 +53,7 @@ create table if not exists public.orders (
       'dispatched',
       'completed',
       'rejected',
+      'replacement_pending',
       'not_received',
       'refunded',
       'expired'
@@ -695,10 +696,130 @@ begin
 end;
 $$;
 
+-- Controlled RPC: Buyer rejects delivery and requests a replacement item (keeps item_price in escrow on same order)
+create or replace function public.request_replacement_on_delivery(
+  p_short_code text,
+  p_rejection_reason text default null
+)
+returns public.orders
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders;
+  v_reason text;
+begin
+  v_reason := trim(coalesce(p_rejection_reason, ''));
+  if length(v_reason) < 3 then
+    raise exception 'A reason for rejection (at least 3 characters) is required.';
+  end if;
+
+  update public.orders
+  set
+    status = 'replacement_pending',
+    pin_hash = null,
+    rejection_reason = v_reason
+  where short_code = p_short_code
+    and status in ('paid_held', 'dispatched')
+  returning * into v_order;
+
+  if not found then
+    raise exception 'Order not found or cannot request replacement in its current state.';
+  end if;
+
+  if v_order.delivery_fee > 0 then
+    update public.profiles
+    set wallet_balance = wallet_balance + v_order.delivery_fee
+    where id = v_order.seller_id;
+
+    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
+    values (v_order.seller_id, v_order.id, 'delivery_compensation', v_order.delivery_fee, 'completed');
+  end if;
+
+  insert into public.order_events (order_id, event_type, metadata)
+  values (
+    v_order.id,
+    'replacement_requested',
+    jsonb_build_object(
+      'short_code', p_short_code,
+      'rejection_reason', v_reason,
+      'delivery_compensation', v_order.delivery_fee,
+      'held_item_price', v_order.item_price
+    )
+  );
+
+  return v_order;
+end;
+$$;
+
+-- Controlled RPC: Buyer pays replacement delivery fee to reactivate the same order
+create or replace function public.pay_replacement_delivery(
+  p_short_code text,
+  p_buyer_phone text,
+  p_pin_hash text,
+  p_payment_method text default 'mpesa',
+  p_payment_reference text default null,
+  p_gateway_fee numeric default 0
+)
+returns public.orders
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders;
+  v_method text := case
+    when p_payment_method in ('mpesa', 'airtel_money', 'card') then p_payment_method
+    else 'mpesa'
+  end;
+begin
+  if p_buyer_phone !~ '^254[71][0-9]{8}$' then
+    raise exception 'Invalid Kenyan phone number. Expected format 2547XXXXXXXX or 2541XXXXXXXX.';
+  end if;
+
+  update public.orders
+  set
+    status = 'paid_held',
+    buyer_phone = p_buyer_phone,
+    pin_hash = p_pin_hash,
+    pin_attempts = 0,
+    dispatched_at = null,
+    kopo_kopo_ref = coalesce(p_payment_reference, kopo_kopo_ref),
+    payment_method = v_method,
+    payment_reference = coalesce(p_payment_reference, payment_reference),
+    gateway_fee = gateway_fee + greatest(0, coalesce(p_gateway_fee, 0))
+  where short_code = p_short_code
+    and status = 'replacement_pending'
+  returning * into v_order;
+
+  if not found then
+    raise exception 'Order not found or not awaiting replacement delivery fee.';
+  end if;
+
+  insert into public.order_events (order_id, event_type, metadata)
+  values (
+    v_order.id,
+    'replacement_delivery_paid',
+    jsonb_build_object(
+      'short_code', p_short_code,
+      'buyer_phone', p_buyer_phone,
+      'payment_method', v_order.payment_method,
+      'payment_reference', v_order.payment_reference,
+      'delivery_fee', v_order.delivery_fee
+    )
+  );
+
+  return v_order;
+end;
+$$;
+
 grant execute on function public.pay_order(text, text, text, text, numeric, text, text) to anon, authenticated;
 grant execute on function public.record_failed_pin_attempt(text, text) to anon, authenticated;
 grant execute on function public.complete_order_with_pin(text, text) to anon, authenticated;
 grant execute on function public.reject_order_at_gate(text, uuid, text) to anon, authenticated;
+grant execute on function public.request_replacement_on_delivery(text, text) to anon, authenticated;
+grant execute on function public.pay_replacement_delivery(text, text, text, text, text, numeric) to anon, authenticated;
 grant execute on function public.request_wallet_withdrawal(numeric) to authenticated;
 grant execute on function public.admin_sweep_platform_revenue(numeric) to authenticated;
 grant execute on function public.auto_release_stale_orders(integer) to anon, authenticated;
