@@ -14,12 +14,10 @@ async function handleAutoRelease(req: Request, res: Response) {
       return;
     }
 
-    if (env.cronSecret) {
-      const authHeader = req.headers.authorization ?? "";
-      if (authHeader !== `Bearer ${env.cronSecret}`) {
-        res.status(401).json({ error: "Unauthorized cron invocation." });
-        return;
-      }
+    const authHeader = req.headers.authorization ?? "";
+    if (!env.cronSecret || authHeader !== `Bearer ${env.cronSecret}`) {
+      res.status(401).json({ error: "Unauthorized cron invocation." });
+      return;
     }
 
     const supabase = createSupabaseClient();

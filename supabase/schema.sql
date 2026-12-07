@@ -540,12 +540,80 @@ begin
 end;
 $$;
 
+-- Controlled RPC: Hourly auto-release for stale dispatched orders (24-48h with no rejection)
+create or replace function public.auto_release_stale_orders(p_hours integer default 24)
+returns setof public.orders
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders;
+  v_seller_credit numeric(12, 2);
+begin
+  for v_order in
+    select o.*
+    from public.orders o
+    where o.status = 'dispatched'
+      and coalesce(o.dispatched_at, o.updated_at) <= now() - make_interval(hours => greatest(1, p_hours))
+      and not exists (
+        select 1
+        from public.order_events e
+        where e.order_id = o.id
+          and e.event_type in ('dispute_opened', 'item_disputed', 'rejected_at_gate')
+      )
+    for update of o skip locked
+  loop
+    update public.orders
+    set
+      status = 'completed',
+      completed_at = now()
+    where id = v_order.id
+    returning * into v_order;
+
+    v_seller_credit := greatest(0, v_order.item_price + v_order.delivery_fee);
+
+    update public.profiles
+    set wallet_balance = wallet_balance + v_seller_credit
+    where id = v_order.seller_id;
+
+    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
+    values (v_order.seller_id, v_order.id, 'escrow_release', v_seller_credit, 'completed');
+
+    if v_order.platform_fee > 0 then
+      update public.platform_ledger
+      set platform_revenue_balance = platform_revenue_balance + v_order.platform_fee
+      where id = 1;
+
+      insert into public.wallet_transactions (user_id, order_id, type, amount, status)
+      values (null, v_order.id, 'platform_fee', v_order.platform_fee, 'completed');
+    end if;
+
+    insert into public.order_events (order_id, event_type, metadata)
+    values (
+      v_order.id,
+      'auto_released',
+      jsonb_build_object(
+        'hours_threshold', p_hours,
+        'short_code', v_order.short_code,
+        'seller_credit', v_seller_credit
+      )
+    );
+
+    return next v_order;
+  end loop;
+
+  return;
+end;
+$$;
+
 grant execute on function public.pay_order(text, text, text, text, numeric) to anon, authenticated;
 grant execute on function public.record_failed_pin_attempt(text, text) to anon, authenticated;
 grant execute on function public.complete_order_with_pin(text, text) to anon, authenticated;
 grant execute on function public.reject_order_at_gate(text, uuid, text) to anon, authenticated;
 grant execute on function public.request_wallet_withdrawal(numeric) to authenticated;
 grant execute on function public.admin_sweep_platform_revenue(numeric) to authenticated;
+grant execute on function public.auto_release_stale_orders(integer) to anon, authenticated;
 grant execute on function public.log_order_event(uuid, text, jsonb) to anon, authenticated;
 
 -- Supabase Storage bucket for item-images
