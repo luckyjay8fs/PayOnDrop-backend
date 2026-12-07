@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import { getBackendEnv } from "../config/env.js";
 import { normalizeKenyanPhone } from "../lib/escrow.js";
 import { hashPin } from "../lib/pin.js";
 import { createSupabaseClient } from "../lib/supabase.js";
-import { sendBuyerPinSms } from "../services/sms.js";
+import { sendBuyerPinSms, sendSms } from "../services/sms.js";
 import type { Order } from "../types/order.js";
 
 interface StkPushBody {
@@ -14,7 +14,7 @@ interface StkPushBody {
 
 export const paymentsRouter = Router();
 
-paymentsRouter.post("/stk-push", async (req, res) => {
+async function handleKopoKopoStkPush(req: Request, res: Response) {
   try {
     const env = getBackendEnv();
     if (!env.isSupabaseConfigured) {
@@ -36,7 +36,7 @@ paymentsRouter.post("/stk-push", async (req, res) => {
     if (!normalizedPhone) {
       res.status(400).json({
         error:
-          "Invalid Kenyan M-Pesa phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
+          "Invalid M-Pesa phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
       });
       return;
     }
@@ -54,76 +54,99 @@ paymentsRouter.post("/stk-push", async (req, res) => {
     }
 
     const typedOrder = order as Order;
-    if (typedOrder.status !== "created") {
+    if (
+      typedOrder.status !== "link_sent" &&
+      typedOrder.status !== "requested"
+    ) {
       res
         .status(409)
         .json({ error: "This order has already been paid or closed." });
       return;
     }
 
-    let intasendPayload: Record<string, unknown>;
-    let mode: "live" | "sandbox" = "sandbox";
+    const checkoutTotalKes =
+      Number(typedOrder.item_price) +
+      Number(typedOrder.delivery_fee) +
+      Number(typedOrder.gateway_fee);
 
     const useMock =
       env.useMockGateway ||
-      env.intasendMock ||
-      !env.intasendSecretKey ||
-      !env.intasendPublishableKey;
+      !env.kopoKopoClientId ||
+      !env.kopoKopoClientSecret ||
+      !env.kopoKopoTillNumber;
+
+    let kopoKopoRef: string;
+    let gatewayPayload: Record<string, unknown>;
+    let mode: "live" | "mock" = "mock";
 
     if (!useMock) {
-      // Live / IntaSend Sandbox API call: /api/v1/payment/mpesa-stk-push/
-      const intasendRes = await fetch(
-        `${env.intasendBaseUrl}/api/v1/payment/mpesa-stk-push/`,
+      // Kopo Kopo K2 Connect V2 OAuth + Incoming Payment STK Push
+      const tokenRes = await fetch(`${env.kopoKopoBaseUrl}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: env.kopoKopoClientId,
+          client_secret: env.kopoKopoClientSecret,
+          grant_type: "client_credentials",
+        }).toString(),
+      });
+      const tokenData = (await tokenRes.json()) as { access_token?: string };
+      if (!tokenRes.ok || !tokenData.access_token) {
+        res.status(502).json({ error: "Kopo Kopo authentication failed." });
+        return;
+      }
+
+      const stkRes = await fetch(
+        `${env.kopoKopoBaseUrl}/api/v1/incoming_payments`,
         {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${env.intasendSecretKey}`,
+            Authorization: `Bearer ${tokenData.access_token}`,
           },
           body: JSON.stringify({
-            public_key: env.intasendPublishableKey,
-            amount: typedOrder.buyer_total_kes,
-            currency: "KES",
-            phone_number: normalizedPhone,
-            api_ref: typedOrder.short_code,
-            narrative: `PayOnDrop Escrow p/${typedOrder.short_code}`,
+            payment_channel: "M-PESA STK Push",
+            till_number: env.kopoKopoTillNumber,
+            subscriber: {
+              phone_number: `+${normalizedPhone}`,
+            },
+            amount: {
+              currency: "KES",
+              value: checkoutTotalKes,
+            },
+            metadata: {
+              short_code: typedOrder.short_code,
+              order_id: typedOrder.id,
+            },
           }),
         }
       );
 
-      const intasendData = (await intasendRes.json()) as Record<
-        string,
-        unknown
-      >;
-      if (!intasendRes.ok) {
+      if (!stkRes.ok) {
+        const errBody = await stkRes.text();
         res.status(502).json({
-          error:
-            (intasendData.detail as string) ??
-            "IntaSend M-Pesa STK Push failed.",
-          intasend: intasendData,
+          error: `Kopo Kopo STK Push failed: ${errBody || stkRes.statusText}`,
         });
         return;
       }
 
       mode = "live";
-      intasendPayload = intasendData;
+      kopoKopoRef =
+        stkRes.headers.get("location")?.split("/").pop() ??
+        `K2-${typedOrder.short_code.toUpperCase()}`;
+      gatewayPayload = {
+        provider: "kopokopo-k2-v2",
+        location: stkRes.headers.get("location"),
+        reference: kopoKopoRef,
+      };
     } else {
-      // Clean mock/sandbox handler mirroring IntaSend /api/v1/payment/mpesa-stk-push/
-      intasendPayload = {
-        id: `mock_${crypto.randomUUID().slice(0, 8)}`,
-        invoice: {
-          invoice_id: `INV-${typedOrder.short_code.toUpperCase()}`,
-          state: "COMPLETE",
-          provider: "MPESA-STK",
-          value: typedOrder.buyer_total_kes,
-          currency: "KES",
-          account: normalizedPhone,
-          api_ref: typedOrder.short_code,
-        },
-        customer: {
-          phone_number: normalizedPhone,
-        },
-        mode: "sandbox-mock",
+      kopoKopoRef = `K2MOCK-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      gatewayPayload = {
+        provider: "kopokopo-k2-v2-mock",
+        reference: kopoKopoRef,
+        amount_kes: checkoutTotalKes,
+        phone_number: `+${normalizedPhone}`,
+        status: "Success",
       };
     }
 
@@ -131,13 +154,14 @@ paymentsRouter.post("/stk-push", async (req, res) => {
     const releasePin = crypto.randomInt(1000, 10000).toString();
     const pinHash = hashPin(releasePin);
 
-    // Transition order created -> paid_held and save pin_hash
     const { data: updatedOrder, error: rpcError } = await supabase.rpc(
       "pay_order",
       {
         p_short_code: typedOrder.short_code,
         p_buyer_phone: normalizedPhone,
         p_pin_hash: pinHash,
+        p_kopo_kopo_ref: kopoKopoRef,
+        p_gateway_fee: Number(typedOrder.gateway_fee),
       }
     );
 
@@ -149,32 +173,50 @@ paymentsRouter.post("/stk-push", async (req, res) => {
     }
 
     const finalOrder = updatedOrder as Order;
-    const sms = await sendBuyerPinSms({
+    const buyerSms = await sendBuyerPinSms({
       buyerPhone: normalizedPhone,
       itemName: finalOrder.item_name,
       shortCode: finalOrder.short_code,
       releasePin,
     });
 
+    // Notify seller: "Funds Secured — Dispatch Rider"
+    const { data: sellerProfile } = await supabase
+      .from("profiles")
+      .select("mpesa_phone")
+      .eq("id", finalOrder.seller_id)
+      .maybeSingle();
+
+    const sellerPhone =
+      (sellerProfile as { mpesa_phone?: string | null } | null)?.mpesa_phone ??
+      null;
+    if (sellerPhone) {
+      await sendSms(
+        sellerPhone,
+        `PayOnDrop: Funds Secured — Dispatch Rider for ${finalOrder.item_name} (p/${finalOrder.short_code}).`
+      );
+    }
+
     if (useMock) {
       console.log(
-        `[PayOnDrop Mock SMS -> ${normalizedPhone}] Order p/${finalOrder.short_code} Release PIN: ${releasePin}`
+        `[PayOnDrop Mock SMS -> Buyer +${normalizedPhone}] p/${finalOrder.short_code} Release PIN: ${releasePin}`
+      );
+      console.log(
+        `[PayOnDrop Seller Alert] Funds Secured — Dispatch Rider for p/${finalOrder.short_code}`
       );
     }
 
     await supabase.rpc("log_order_event", {
       p_order_id: finalOrder.id,
       p_event_type: "pin_sent",
-      p_actor_role: "system",
-      p_actor_phone: normalizedPhone,
-      p_metadata: sms,
+      p_metadata: { buyer_phone: normalizedPhone, sms: buyerSms },
     });
 
     res.json({
       ok: true,
       mode,
-      intasend: intasendPayload,
-      sms,
+      gateway: gatewayPayload,
+      sms: buyerSms,
       ...(useMock ? { test_pin: releasePin } : {}),
       order: finalOrder,
     });
@@ -183,7 +225,10 @@ paymentsRouter.post("/stk-push", async (req, res) => {
       error:
         err instanceof Error
           ? err.message
-          : "Unexpected error initiating M-Pesa STK Push.",
+          : "Unexpected error initiating Kopo Kopo STK Push.",
     });
   }
-});
+}
+
+paymentsRouter.post("/kopokopo/stk-push", handleKopoKopoStkPush);
+paymentsRouter.post("/stk-push", handleKopoKopoStkPush);

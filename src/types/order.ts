@@ -1,42 +1,61 @@
 export type FeePayer = "buyer" | "seller" | "split";
 
 export type OrderStatus =
-  | "created"
+  | "requested"
+  | "link_sent"
   | "paid_held"
   | "dispatched"
   | "completed"
   | "rejected"
-  | "disputed"
-  | "refunded";
+  | "expired";
+
+export interface Profile {
+  id: string;
+  full_name: string | null;
+  shop_name: string | null;
+  mpesa_phone: string | null;
+  wallet_balance: number;
+  role: "user" | "admin";
+  created_at: string;
+  updated_at: string;
+}
 
 export interface Order {
   id: string;
   short_code: string;
   seller_id: string;
-  item_name: string;
-  price_kes: number;
-  delivery_fee_kes: number;
-  fee_payer: FeePayer;
-  payondrop_fee_kes: number;
-  buyer_total_kes: number;
-  seller_payout_kes: number;
-  status: OrderStatus;
+  buyer_id?: string | null;
   buyer_phone: string | null;
   rider_phone: string | null;
-  release_pin?: string | null;
+  item_name: string;
+  item_description?: string | null;
+  item_images?: string[];
+  item_price: number;
+  delivery_fee: number;
+  platform_fee: number;
+  gateway_fee: number;
+  fee_payer: FeePayer;
   pin_hash?: string | null;
   pin_attempts?: number;
-  dispute_photo_url?: string | null;
-  dispute_reason?: string | null;
+  status: OrderStatus;
+  kopo_kopo_ref?: string | null;
+  dispatched_at?: string | null;
+  completed_at?: string | null;
   created_at: string;
   updated_at: string;
 }
 
-export interface EscrowBreakdown {
-  subtotalKes: number;
-  payondropFeeKes: number;
-  buyerFeeKes: number;
-  sellerFeeKes: number;
-  buyerTotalKes: number;
-  sellerPayoutKes: number;
+export interface WalletTransaction {
+  id: string;
+  user_id: string | null;
+  order_id: string | null;
+  type:
+    | "escrow_release"
+    | "delivery_compensation"
+    | "refund"
+    | "withdrawal"
+    | "platform_fee";
+  amount: number;
+  status: "completed" | "pending";
+  created_at: string;
 }

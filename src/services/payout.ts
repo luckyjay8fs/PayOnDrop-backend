@@ -2,8 +2,8 @@ import crypto from "node:crypto";
 import type { Order } from "../types/order.js";
 
 export interface SplitPayoutResult {
-  status: "queued_placeholder";
-  provider: "intasend-b2c-placeholder";
+  status: "credited_to_wallet";
+  provider: "kopokopo-k2-wallet-ledger";
   reference: string;
   shortCode: string;
   sellerPayoutKes: number;
@@ -11,23 +11,25 @@ export interface SplitPayoutResult {
   triggeredAt: string;
 }
 
-/**
- * Placeholder for automated M-Pesa B2C split disbursement upon delivery completion.
- * Releases `seller_payout_kes` to the seller and retains `payondrop_fee_kes` as platform fee.
- */
 export async function triggerAutomatedSplitPayout(
   order: Order
 ): Promise<SplitPayoutResult> {
+  const sellerPayoutKes = Math.max(
+    0,
+    Number(order.item_price) +
+      Number(order.delivery_fee) -
+      Number(order.platform_fee)
+  );
   const result: SplitPayoutResult = {
-    status: "queued_placeholder",
-    provider: "intasend-b2c-placeholder",
-    reference: `PAYOUT-${order.short_code.toUpperCase()}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`,
+    status: "credited_to_wallet",
+    provider: "kopokopo-k2-wallet-ledger",
+    reference: `K2-LEDGER-${order.short_code.toUpperCase()}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`,
     shortCode: order.short_code,
-    sellerPayoutKes: order.seller_payout_kes,
-    platformFeeKes: order.payondrop_fee_kes,
+    sellerPayoutKes,
+    platformFeeKes: Number(order.platform_fee),
     triggeredAt: new Date().toISOString(),
   };
 
-  console.log("[PayOnDrop Split Payout Placeholder]", JSON.stringify(result));
+  console.log("[PayOnDrop K2 Wallet Ledger]", JSON.stringify(result));
   return result;
 }

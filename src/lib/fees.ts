@@ -1,55 +1,58 @@
-import type { FeePayer } from "../types/order.js";
-
 /**
- * Server-side only platform fee engine.
- * - Orders <= KES 1,059: KES 0
- * - Orders > KES 1,059: 0.8% rounded to the nearest shilling
+ * Server-side only Fee & Kopo Kopo Pass-Through Engine.
  */
-export function calculatePlatformFee(orderAmountKes: number): number {
-  if (orderAmountKes <= 1059) {
+
+export function calculatePlatformFee(itemPriceKes: number): number {
+  if (itemPriceKes <= 499) {
     return 0;
   }
-  // 0.8% for orders strictly over KES 1,059, rounded to nearest shilling
-  return Math.round(orderAmountKes * 0.008);
+  // 0.8% pure profit on item price strictly over KES 499, rounded to nearest shilling
+  return Math.round(itemPriceKes * 0.008);
+}
+
+/**
+ * Exact Kopo Kopo Lipa na M-PESA collection rates:
+ * - subtotal <= 500: 0
+ * - subtotal < 36365: Math.ceil(subtotal * 0.0055) (0.55%)
+ * - subtotal >= 36365: 200 (KES 200 flat cap)
+ */
+export function calculateKopoKopoCollectionFee(subtotalKes: number): number {
+  if (subtotalKes <= 500) {
+    return 0;
+  }
+  if (subtotalKes < 36365) {
+    return Math.ceil(subtotalKes * 0.0055);
+  }
+  return 200;
 }
 
 export interface ServerOrderAmounts {
+  itemPriceKes: number;
+  deliveryFeeKes: number;
   subtotalKes: number;
+  gatewayFeeKes: number;
   platformFeeKes: number;
-  buyerFeeKes: number;
-  sellerFeeKes: number;
   buyerTotalKes: number;
   sellerPayoutKes: number;
 }
 
 export function calculateServerOrderAmounts(
-  priceKes: number,
-  deliveryFeeKes: number,
-  feePayer: FeePayer
+  itemPriceKes: number,
+  deliveryFeeKes: number
 ): ServerOrderAmounts {
-  const safePrice = Math.max(0, Math.round(priceKes));
-  const safeDelivery = Math.max(0, Math.round(deliveryFeeKes));
-  const subtotalKes = safePrice + safeDelivery;
-  const platformFeeKes = calculatePlatformFee(subtotalKes);
-
-  let buyerFeeKes = 0;
-  let sellerFeeKes = 0;
-
-  if (feePayer === "buyer") {
-    buyerFeeKes = platformFeeKes;
-  } else if (feePayer === "seller") {
-    sellerFeeKes = platformFeeKes;
-  } else {
-    buyerFeeKes = Math.ceil(platformFeeKes / 2);
-    sellerFeeKes = platformFeeKes - buyerFeeKes;
-  }
+  const safeItemPrice = Math.max(0, Math.round(itemPriceKes));
+  const safeDeliveryFee = Math.max(0, Math.round(deliveryFeeKes));
+  const subtotalKes = safeItemPrice + safeDeliveryFee;
+  const gatewayFeeKes = calculateKopoKopoCollectionFee(subtotalKes);
+  const platformFeeKes = calculatePlatformFee(safeItemPrice);
 
   return {
+    itemPriceKes: safeItemPrice,
+    deliveryFeeKes: safeDeliveryFee,
     subtotalKes,
+    gatewayFeeKes,
     platformFeeKes,
-    buyerFeeKes,
-    sellerFeeKes,
-    buyerTotalKes: subtotalKes + buyerFeeKes,
-    sellerPayoutKes: Math.max(0, subtotalKes - sellerFeeKes),
+    buyerTotalKes: safeItemPrice + safeDeliveryFee + gatewayFeeKes,
+    sellerPayoutKes: Math.max(0, subtotalKes - platformFeeKes),
   };
 }

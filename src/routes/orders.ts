@@ -8,16 +8,12 @@ import { triggerAutomatedSplitPayout } from "../services/payout.js";
 import { sendRiderDispatchSms } from "../services/sms.js";
 import type { FeePayer, Order } from "../types/order.js";
 
-interface VerifyPinBody {
-  short_code?: string;
-  rider_phone?: string;
-  pin?: string;
-}
-
 export const ordersRouter = Router();
 
 interface CreateOrderBody {
   item_name?: string;
+  item_description?: string;
+  item_images?: string[];
   item_price?: number;
   price_kes?: number;
   delivery_fee?: number;
@@ -53,38 +49,38 @@ async function handleCreateOrder(req: Request, res: Response) {
 
     const body = (req.body ?? {}) as CreateOrderBody;
     const itemName = body.item_name?.trim() ?? "";
-    const priceKes = Number(body.item_price ?? body.price_kes);
-    const deliveryFeeKes = Number(
+    const itemDescription = body.item_description?.trim() ?? null;
+    const itemImages = Array.isArray(body.item_images)
+      ? body.item_images.filter(
+          (url): url is string => typeof url === "string" && url.trim().length > 0
+        )
+      : [];
+    const itemPrice = Number(body.item_price ?? body.price_kes);
+    const deliveryFee = Number(
       body.delivery_fee ?? body.delivery_fee_kes ?? 0
     );
-    const feePayer = body.fee_payer;
+    const feePayer: FeePayer =
+      body.fee_payer === "seller" || body.fee_payer === "split"
+        ? body.fee_payer
+        : "buyer";
 
     if (!itemName) {
       res.status(400).json({ error: "Item name is required." });
       return;
     }
 
-    if (!Number.isFinite(priceKes) || priceKes <= 0) {
-      res.status(400).json({ error: "Price must be greater than KES 0." });
+    if (!Number.isFinite(itemPrice) || itemPrice <= 0) {
+      res.status(400).json({ error: "Item price must be greater than KES 0." });
       return;
     }
 
-    if (!Number.isFinite(deliveryFeeKes) || deliveryFeeKes < 0) {
+    if (!Number.isFinite(deliveryFee) || deliveryFee < 0) {
       res.status(400).json({ error: "Delivery fee cannot be negative." });
       return;
     }
 
-    if (feePayer !== "buyer" && feePayer !== "seller" && feePayer !== "split") {
-      res.status(400).json({ error: "Invalid fee_payer." });
-      return;
-    }
-
-    // Strictly compute platform_fee and totals on the server; never trust client-submitted fees.
-    const amounts = calculateServerOrderAmounts(
-      priceKes,
-      deliveryFeeKes,
-      feePayer
-    );
+    // Strictly compute platform_fee and gateway_fee on the server
+    const amounts = calculateServerOrderAmounts(itemPrice, deliveryFee);
 
     let insertedOrder: Order | null = null;
     let lastError: string | null = null;
@@ -97,13 +93,14 @@ async function handleCreateOrder(req: Request, res: Response) {
           short_code: shortCode,
           seller_id: userData.user.id,
           item_name: itemName,
-          price_kes: Math.round(priceKes),
-          delivery_fee_kes: Math.round(deliveryFeeKes),
+          item_description: itemDescription,
+          item_images: itemImages,
+          item_price: amounts.itemPriceKes,
+          delivery_fee: amounts.deliveryFeeKes,
+          platform_fee: amounts.platformFeeKes,
+          gateway_fee: amounts.gatewayFeeKes,
           fee_payer: feePayer,
-          payondrop_fee_kes: amounts.platformFeeKes,
-          buyer_total_kes: amounts.buyerTotalKes,
-          seller_payout_kes: amounts.sellerPayoutKes,
-          status: "created",
+          status: "link_sent",
         })
         .select()
         .single();
@@ -133,6 +130,8 @@ async function handleCreateOrder(req: Request, res: Response) {
     res.status(201).json({
       ok: true,
       platform_fee: amounts.platformFeeKes,
+      gateway_fee: amounts.gatewayFeeKes,
+      buyer_total_kes: amounts.buyerTotalKes,
       shareUrl,
       shareFullUrl,
       order: insertedOrder,
@@ -182,7 +181,7 @@ ordersRouter.post("/dispatch", async (req, res) => {
     if (!normalizedRiderPhone) {
       res.status(400).json({
         error:
-          "Invalid Kenyan rider phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
+          "Invalid rider phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
       });
       return;
     }
@@ -216,9 +215,7 @@ ordersRouter.post("/dispatch", async (req, res) => {
     await supabase.rpc("log_order_event", {
       p_order_id: typedOrder.id,
       p_event_type: "dispatched",
-      p_actor_role: "seller",
-      p_actor_phone: normalizedRiderPhone,
-      p_metadata: { verify_url: verifyUrl },
+      p_metadata: { rider_phone: normalizedRiderPhone, verify_url: verifyUrl },
     });
 
     const sms = await sendRiderDispatchSms({
@@ -260,11 +257,23 @@ ordersRouter.post("/reject", async (req, res) => {
       return;
     }
 
-    const supabase = createSupabaseClient();
+    const authHeader = req.headers.authorization ?? "";
+    const token = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const supabase = createSupabaseClient(token || undefined);
+
+    let buyerUserId: string | null = null;
+    if (token) {
+      const { data: userData } = await supabase.auth.getUser(token);
+      buyerUserId = userData.user?.id ?? null;
+    }
+
     const { data: rejectedOrder, error } = await supabase.rpc(
       "reject_order_at_gate",
       {
         p_short_code: shortCode,
+        p_buyer_user_id: buyerUserId,
       }
     );
 
@@ -287,106 +296,6 @@ ordersRouter.post("/reject", async (req, res) => {
   }
 });
 
-ordersRouter.post("/:shortCode/dispatch", async (req, res) => {
-  try {
-    const env = getBackendEnv();
-    if (!env.isSupabaseConfigured) {
-      res.status(500).json({ error: "Supabase is not configured." });
-      return;
-    }
-
-    const authHeader = req.headers.authorization ?? "";
-    const token = authHeader.startsWith("Bearer ")
-      ? authHeader.slice(7).trim()
-      : "";
-    if (!token) {
-      res.status(401).json({ error: "Missing Authorization bearer token." });
-      return;
-    }
-
-    const shortCode = req.params.shortCode?.trim();
-    const { rider_phone } = (req.body ?? {}) as { rider_phone?: string };
-    const normalizedRiderPhone = rider_phone
-      ? normalizeKenyanPhone(rider_phone)
-      : null;
-
-    if (!shortCode) {
-      res.status(400).json({ error: "Missing order short_code." });
-      return;
-    }
-
-    if (!normalizedRiderPhone) {
-      res.status(400).json({
-        error:
-          "Invalid Kenyan rider phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
-      });
-      return;
-    }
-
-    const supabase = createSupabaseClient(token);
-    const { data: updatedOrder, error: updateError } = await supabase
-      .from("orders")
-      .update({
-        rider_phone: normalizedRiderPhone,
-        status: "dispatched",
-      })
-      .eq("short_code", shortCode)
-      .eq("status", "paid_held")
-      .select()
-      .single();
-
-    if (updateError || !updatedOrder) {
-      res.status(400).json({
-        error:
-          updateError?.message ??
-          "Unable to dispatch order. Ensure it is in paid_held state.",
-      });
-      return;
-    }
-
-    const typedOrder = updatedOrder as Order;
-    const verifyUrl = `${env.frontendUrl.replace(/\/$/, "")}/verify/${typedOrder.short_code}`;
-
-    await supabase.rpc("log_order_event", {
-      p_order_id: typedOrder.id,
-      p_event_type: "rider_dispatched",
-      p_actor_role: "seller",
-      p_actor_phone: normalizedRiderPhone,
-      p_metadata: { verify_url: verifyUrl },
-    });
-
-    const sms = await sendRiderDispatchSms({
-      riderPhone: normalizedRiderPhone,
-      itemName: typedOrder.item_name,
-      shortCode: typedOrder.short_code,
-      verifyUrl,
-    });
-
-    await supabase.rpc("log_order_event", {
-      p_order_id: typedOrder.id,
-      p_event_type: sms.ok
-        ? "rider_dispatch_sms_sent"
-        : "rider_dispatch_sms_failed",
-      p_actor_role: "system",
-      p_actor_phone: normalizedRiderPhone,
-      p_metadata: sms,
-    });
-
-    res.json({
-      ok: true,
-      order: typedOrder,
-      sms,
-    });
-  } catch (err) {
-    res.status(500).json({
-      error:
-        err instanceof Error
-          ? err.message
-          : "Unexpected error dispatching rider.",
-    });
-  }
-});
-
 ordersRouter.post("/verify-pin", async (req, res) => {
   try {
     const env = getBackendEnv();
@@ -395,7 +304,11 @@ ordersRouter.post("/verify-pin", async (req, res) => {
       return;
     }
 
-    const body = (req.body ?? {}) as VerifyPinBody;
+    const body = (req.body ?? {}) as {
+      short_code?: string;
+      rider_phone?: string;
+      pin?: string;
+    };
     const shortCode = body.short_code?.trim();
     const normalizedRiderPhone = body.rider_phone
       ? normalizeKenyanPhone(body.rider_phone)
@@ -410,7 +323,7 @@ ordersRouter.post("/verify-pin", async (req, res) => {
     if (!normalizedRiderPhone) {
       res.status(400).json({
         error:
-          "Invalid Kenyan rider phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
+          "Invalid rider phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
       });
       return;
     }
@@ -453,7 +366,8 @@ ordersRouter.post("/verify-pin", async (req, res) => {
       typedOrder.rider_phone !== normalizedRiderPhone
     ) {
       res.status(403).json({
-        error: "Rider phone number does not match the assigned rider for this order.",
+        error:
+          "Rider phone number does not match the assigned rider for this order.",
       });
       return;
     }
@@ -514,14 +428,6 @@ ordersRouter.post("/verify-pin", async (req, res) => {
 
     const finalOrder = completedOrder as Order;
     const payout = await triggerAutomatedSplitPayout(finalOrder);
-
-    await supabase.rpc("log_order_event", {
-      p_order_id: finalOrder.id,
-      p_event_type: "split_payout_triggered",
-      p_actor_role: "system",
-      p_actor_phone: normalizedRiderPhone,
-      p_metadata: payout,
-    });
 
     res.json({
       ok: true,

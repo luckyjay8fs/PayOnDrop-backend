@@ -35,6 +35,12 @@ export function getBackendEnv() {
       process.env.INTASEND_BASE_URL ?? "https://sandbox.intasend.com",
     intasendMock: process.env.INTASEND_MOCK === "true",
     useMockGateway: process.env.USE_MOCK_GATEWAY !== "false",
+    kopoKopoBaseUrl:
+      process.env.KOPOKOPO_BASE_URL ?? "https://sandbox.kopokopo.com",
+    kopoKopoClientId: process.env.KOPOKOPO_CLIENT_ID ?? "",
+    kopoKopoClientSecret: process.env.KOPOKOPO_CLIENT_SECRET ?? "",
+    kopoKopoApiKey: process.env.KOPOKOPO_API_KEY ?? "",
+    kopoKopoTillNumber: process.env.KOPOKOPO_TILL_NUMBER ?? "",
     adminUserId: process.env.ADMIN_USER_ID ?? "",
     atApiKey: process.env.AT_API_KEY ?? "",
     atUsername: process.env.AT_USERNAME ?? "sandbox",

@@ -6,6 +6,7 @@ import { cronRouter } from "./routes/cron.js";
 import { healthRouter } from "./routes/health.js";
 import { ordersRouter } from "./routes/orders.js";
 import { paymentsRouter } from "./routes/payments.js";
+import { walletRouter } from "./routes/wallet.js";
 
 const env = getBackendEnv();
 const app = express();
@@ -23,6 +24,7 @@ app.use("/api/admin", adminRouter);
 app.use("/api/cron", cronRouter);
 app.use("/api/orders", ordersRouter);
 app.use("/api/payments", paymentsRouter);
+app.use("/api/wallet", walletRouter);
 
 app.listen(env.port, () => {
   console.log(`PayOnDrop backend listening on http://localhost:${env.port}`);

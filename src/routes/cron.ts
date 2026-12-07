@@ -43,8 +43,6 @@ async function handleAutoRelease(req: Request, res: Response) {
       await supabase.rpc("log_order_event", {
         p_order_id: order.id,
         p_event_type: "auto_release_payout_triggered",
-        p_actor_role: "system",
-        p_actor_phone: order.rider_phone,
         p_metadata: payout,
       });
       results.push({
