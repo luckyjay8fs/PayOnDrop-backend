@@ -59,7 +59,7 @@ create table if not exists public.orders (
     )
   ),
   kopo_kopo_ref text,
-  payment_method text not null default 'mpesa' check (payment_method in ('mpesa', 'card')),
+  payment_method text not null default 'mpesa' check (payment_method in ('mpesa', 'airtel_money', 'card')),
   payment_reference text,
   rejection_reason text,
   grace_expires_at timestamptz,
@@ -264,7 +264,10 @@ set search_path = public
 as $$
 declare
   v_order public.orders;
-  v_method text := case when p_payment_method = 'card' then 'card' else 'mpesa' end;
+  v_method text := case
+    when p_payment_method in ('mpesa', 'airtel_money', 'card') then p_payment_method
+    else 'mpesa'
+  end;
 begin
   if p_buyer_phone !~ '^254[71][0-9]{8}$' then
     raise exception 'Invalid Kenyan phone number. Expected format 2547XXXXXXXX or 2541XXXXXXXX.';
@@ -470,7 +473,11 @@ begin
       'refund_to_original_method',
       v_order.item_price,
       'completed',
-      case when v_order.payment_method = 'card' then 'card_bank' else 'mpesa' end,
+      case
+        when v_order.payment_method = 'card' then 'card_bank'
+        when v_order.payment_method = 'airtel_money' then 'airtel_money'
+        else 'mpesa'
+      end,
       coalesce(v_order.payment_reference, v_order.buyer_phone)
     );
   end if;

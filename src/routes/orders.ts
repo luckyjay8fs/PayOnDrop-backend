@@ -350,7 +350,12 @@ ordersRouter.post("/reject", async (req, res) => {
 
     const finalOrder = rejectedOrder as Order;
     const refundAmount = Math.max(0, Number(finalOrder.item_price));
-    const paymentMethod = finalOrder.payment_method === "card" ? "card" : "mpesa";
+    const paymentMethod =
+      finalOrder.payment_method === "card"
+        ? "card"
+        : finalOrder.payment_method === "airtel_money"
+          ? "airtel_money"
+          : "mpesa";
     const paymentReference =
       finalOrder.payment_reference ?? finalOrder.kopo_kopo_ref ?? null;
     const useMock =
@@ -385,7 +390,10 @@ ordersRouter.post("/reject", async (req, res) => {
           return;
         }
 
-        if (paymentMethod === "mpesa" && finalOrder.buyer_phone) {
+        if (
+          (paymentMethod === "mpesa" || paymentMethod === "airtel_money") &&
+          finalOrder.buyer_phone
+        ) {
           const payRes = await fetch(`${env.kopoKopoBaseUrl}/api/v1/payments`, {
             method: "POST",
             headers: {

@@ -1,5 +1,5 @@
 export type FeePayer = "buyer" | "seller" | "split";
-export type PaymentMethod = "mpesa" | "card";
+export type PaymentMethod = "mpesa" | "airtel_money" | "card";
 export type PayoutChannel = "mpesa" | "airtel_money" | "card_bank";
 
 export type OrderStatus =

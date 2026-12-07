@@ -5,12 +5,18 @@ import { normalizeKenyanPhone } from "../lib/escrow.js";
 import { hashPin } from "../lib/pin.js";
 import { createSupabaseClient } from "../lib/supabase.js";
 import { sendBuyerPinSms, sendSms } from "../services/sms.js";
-import type { Order } from "../types/order.js";
+import type { Order, PaymentMethod } from "../types/order.js";
 
 interface StkPushBody {
   short_code?: string;
   buyer_phone?: string;
-  payment_method?: "mpesa" | "card";
+  payment_method?: PaymentMethod;
+}
+
+function resolvePaymentChannel(method: PaymentMethod): string {
+  if (method === "airtel_money") return "Airtel Money";
+  if (method === "card") return "Card";
+  return "M-PESA STK Push";
 }
 
 export const paymentsRouter = Router();
@@ -28,6 +34,12 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     const normalizedPhone = body.buyer_phone
       ? normalizeKenyanPhone(body.buyer_phone)
       : null;
+    const paymentMethod: PaymentMethod =
+      body.payment_method === "airtel_money"
+        ? "airtel_money"
+        : body.payment_method === "card"
+          ? "card"
+          : "mpesa";
 
     if (!shortCode) {
       res.status(400).json({ error: "Missing order short_code." });
@@ -107,7 +119,7 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
             Authorization: `Bearer ${tokenData.access_token}`,
           },
           body: JSON.stringify({
-            payment_channel: "M-PESA STK Push",
+            payment_channel: resolvePaymentChannel(paymentMethod),
             till_number: env.kopoKopoTillNumber,
             subscriber: {
               phone_number: `+${normalizedPhone}`,
@@ -156,8 +168,6 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     const releasePin = crypto.randomInt(1000, 10000).toString();
     const pinHash = hashPin(releasePin);
 
-    const paymentMethod = body.payment_method === "card" ? "card" : "mpesa";
-
     const { data: updatedOrder, error: rpcError } = await supabase.rpc(
       "pay_order",
       {
@@ -186,7 +196,7 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
       releasePin,
     });
 
-    // Notify seller: "Funds Secured — Dispatch Rider"
+    // Notify seller: "Payment secured in escrow"
     const { data: sellerProfile } = await supabase
       .from("profiles")
       .select("mpesa_phone")
@@ -200,7 +210,7 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     if (sellerPhone) {
       sellerSmsResult = await sendSms(
         sellerPhone,
-        `PayOnDrop: Payment secured in escrow for Order #${finalOrder.short_code} (KES ${Number(finalOrder.item_price)}). You may now dispatch your rider from your dashboard.`
+        `PayOnDrop: Payment secured in escrow for Order #${finalOrder.short_code} (KES ${Number(finalOrder.item_price)}). You may now dispatch your order using your chosen delivery method.`
       );
     }
 
@@ -209,7 +219,7 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
         `[PayOnDrop Mock SMS -> Buyer +${normalizedPhone}] p/${finalOrder.short_code} Release PIN: ${releasePin}`
       );
       console.log(
-        `[PayOnDrop Mock SMS -> Seller ${sellerPhone ?? "unknown"}] PayOnDrop: Payment secured in escrow for Order #${finalOrder.short_code} (KES ${Number(finalOrder.item_price)}). You may now dispatch your rider from your dashboard.`
+        `[PayOnDrop Mock SMS -> Seller ${sellerPhone ?? "unknown"}] PayOnDrop: Payment secured in escrow for Order #${finalOrder.short_code} (KES ${Number(finalOrder.item_price)}). You may now dispatch your order using your chosen delivery method.`
       );
     }
 

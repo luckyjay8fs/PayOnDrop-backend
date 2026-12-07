@@ -113,7 +113,7 @@ export function buildBuyerPinMessage(params: {
   shortCode: string;
   releasePin: string;
 }): string {
-  return `PayOnDrop: Payment held for ${params.itemName} (p/${params.shortCode}). Your Release PIN is ${params.releasePin}. Share this PIN with the rider ONLY after inspecting your item.`;
+  return `PayOnDrop: Payment held for ${params.itemName} (p/${params.shortCode}). Your Release PIN is ${params.releasePin}. Share this PIN ONLY after receiving and inspecting your order.`;
 }
 
 export function buildRiderDispatchMessage(params: {
@@ -121,7 +121,7 @@ export function buildRiderDispatchMessage(params: {
   shortCode: string;
   verifyUrl: string;
 }): string {
-  return `PayOnDrop: You have been dispatched for ${params.itemName} (p/${params.shortCode}). Enter the buyer's 4-digit Release PIN on delivery here: ${params.verifyUrl}`;
+  return `PayOnDrop Delivery: Order #${params.shortCode} (${params.itemName}) has been dispatched. Open ${params.verifyUrl} upon delivery to enter the buyer's 4-digit Release PIN.`;
 }
 
 export async function sendBuyerPinSms(params: {
