@@ -306,10 +306,16 @@ ordersRouter.post("/reject", async (req, res) => {
       return;
     }
 
-    const { short_code, rejection_reason } = (req.body ?? {}) as {
+    const { short_code, rejection_reason, resolution_preference } = (req.body ??
+      {}) as {
       short_code?: string;
       rejection_reason?: string;
+      resolution_preference?: "refund_only" | "request_replacement";
     };
+    const resolutionPreference =
+      resolution_preference === "request_replacement"
+        ? "request_replacement"
+        : "refund_only";
     const shortCode = short_code?.trim();
     const reason = rejection_reason?.trim() ?? "";
     if (!shortCode) {
@@ -432,20 +438,59 @@ ordersRouter.post("/reject", async (req, res) => {
         p_event_type: "refund_to_original_method",
         p_metadata: {
           short_code: finalOrder.short_code,
+          order_number: formatOrderNumber(finalOrder.short_code),
           payment_method: paymentMethod,
           payment_reference: paymentReference,
           buyer_phone: finalOrder.buyer_phone,
           refund_amount: refundAmount,
           refund_gateway_ref: refundGatewayRef,
+          resolution_preference: resolutionPreference,
         },
       });
     }
+
+    // Immediately notify seller of rejection & return/replacement preference
+    const serviceClient = createServiceRoleClient();
+    const { data: sellerProfile } = await serviceClient
+      .from("profiles")
+      .select("mpesa_phone")
+      .eq("id", finalOrder.seller_id)
+      .maybeSingle();
+
+    const sellerPhone =
+      (sellerProfile as { mpesa_phone?: string | null } | null)?.mpesa_phone ??
+      null;
+    const orderNo = formatOrderNumber(finalOrder.short_code);
+    const nextStepText =
+      resolutionPreference === "request_replacement"
+        ? "Buyer requested a replacement item (send a new link with new delivery fee + 0.8% protection fee) after returning the rejected order."
+        : "Buyer opted for a refund only; arrange return of the rejected order.";
+    const sellerAlert = `PayOnDrop: Buyer rejected Order ${orderNo} on delivery (Reason: ${reason}). Item Price refunded to buyer; Delivery Fee credited to your wallet. ${nextStepText}`;
+
+    if (env.useMockGateway || !env.atApiKey) {
+      console.log(
+        `[PayOnDrop Mock SMS -> Seller ${sellerPhone ? `+${sellerPhone}` : finalOrder.seller_id}] ${sellerAlert}`
+      );
+    } else if (sellerPhone) {
+      await sendSms(sellerPhone, sellerAlert);
+    }
+
+    await serviceClient.rpc("log_order_event", {
+      p_order_id: finalOrder.id,
+      p_event_type: "seller_notified_rejected",
+      p_metadata: {
+        order_number: orderNo,
+        seller_phone: sellerPhone,
+        resolution_preference: resolutionPreference,
+      },
+    });
 
     res.json({
       ok: true,
       refund_method: paymentMethod,
       refund_amount: refundAmount,
       refund_reference: refundGatewayRef,
+      resolution_preference: resolutionPreference,
       order: finalOrder,
     });
   } catch (err) {
