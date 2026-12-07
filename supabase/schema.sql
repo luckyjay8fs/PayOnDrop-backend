@@ -59,6 +59,8 @@ create table if not exists public.orders (
     )
   ),
   kopo_kopo_ref text,
+  payment_method text not null default 'mpesa' check (payment_method in ('mpesa', 'card')),
+  payment_reference text,
   rejection_reason text,
   grace_expires_at timestamptz,
   dispatched_at timestamptz,
@@ -77,10 +79,22 @@ create table if not exists public.wallet_transactions (
   user_id uuid references auth.users(id) on delete cascade,
   order_id uuid references public.orders(id) on delete set null,
   type text not null check (
-    type in ('escrow_release', 'delivery_compensation', 'refund', 'withdrawal', 'platform_fee', 'admin_sweep')
+    type in (
+      'escrow_release',
+      'delivery_compensation',
+      'refund',
+      'refund_to_original_method',
+      'withdrawal',
+      'platform_fee',
+      'admin_sweep'
+    )
   ),
   amount numeric(12, 2) not null check (amount >= 0),
   status text not null default 'completed' check (status in ('completed', 'pending')),
+  payout_channel text check (
+    payout_channel is null or payout_channel in ('mpesa', 'airtel_money', 'card_bank')
+  ),
+  payout_destination text,
   created_at timestamptz not null default now()
 );
 
@@ -239,7 +253,9 @@ create or replace function public.pay_order(
   p_buyer_phone text,
   p_pin_hash text,
   p_kopo_kopo_ref text default null,
-  p_gateway_fee numeric default 0
+  p_gateway_fee numeric default 0,
+  p_payment_method text default 'mpesa',
+  p_payment_reference text default null
 )
 returns public.orders
 language plpgsql
@@ -248,6 +264,7 @@ set search_path = public
 as $$
 declare
   v_order public.orders;
+  v_method text := case when p_payment_method = 'card' then 'card' else 'mpesa' end;
 begin
   if p_buyer_phone !~ '^254[71][0-9]{8}$' then
     raise exception 'Invalid Kenyan phone number. Expected format 2547XXXXXXXX or 2541XXXXXXXX.';
@@ -260,6 +277,8 @@ begin
     pin_hash = p_pin_hash,
     pin_attempts = 0,
     kopo_kopo_ref = coalesce(p_kopo_kopo_ref, kopo_kopo_ref),
+    payment_method = v_method,
+    payment_reference = coalesce(p_payment_reference, p_kopo_kopo_ref, payment_reference),
     gateway_fee = greatest(0, coalesce(p_gateway_fee, 0))
   where short_code = p_short_code
     and status in ('requested', 'link_sent')
@@ -435,16 +454,25 @@ begin
     (select id from public.profiles where mpesa_phone = v_order.buyer_phone limit 1)
   );
 
-  if v_buyer_id is not null and v_order.item_price > 0 then
-    update public.profiles
-    set wallet_balance = wallet_balance + v_order.item_price
-    where id = v_buyer_id;
-
-    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-    values (v_buyer_id, v_order.id, 'refund', v_order.item_price, 'completed');
-  else
-    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-    values (null, v_order.id, 'refund', v_order.item_price, 'pending');
+  if v_order.item_price > 0 then
+    insert into public.wallet_transactions (
+      user_id,
+      order_id,
+      type,
+      amount,
+      status,
+      payout_channel,
+      payout_destination
+    )
+    values (
+      v_buyer_id,
+      v_order.id,
+      'refund_to_original_method',
+      v_order.item_price,
+      'completed',
+      case when v_order.payment_method = 'card' then 'card_bank' else 'mpesa' end,
+      coalesce(v_order.payment_reference, v_order.buyer_phone)
+    );
   end if;
 
   insert into public.order_events (order_id, event_type, metadata)
@@ -456,7 +484,9 @@ begin
       'buyer_id', v_buyer_id,
       'rejection_reason', v_reason,
       'delivery_compensation', v_order.delivery_fee,
-      'refund_amount', v_order.item_price
+      'refund_amount', v_order.item_price,
+      'payment_method', v_order.payment_method,
+      'payment_reference', v_order.payment_reference
     )
   );
 
@@ -658,7 +688,7 @@ begin
 end;
 $$;
 
-grant execute on function public.pay_order(text, text, text, text, numeric) to anon, authenticated;
+grant execute on function public.pay_order(text, text, text, text, numeric, text, text) to anon, authenticated;
 grant execute on function public.record_failed_pin_attempt(text, text) to anon, authenticated;
 grant execute on function public.complete_order_with_pin(text, text) to anon, authenticated;
 grant execute on function public.reject_order_at_gate(text, uuid, text) to anon, authenticated;

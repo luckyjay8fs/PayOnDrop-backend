@@ -348,9 +348,92 @@ ordersRouter.post("/reject", async (req, res) => {
       return;
     }
 
+    const finalOrder = rejectedOrder as Order;
+    const refundAmount = Math.max(0, Number(finalOrder.item_price));
+    const paymentMethod = finalOrder.payment_method === "card" ? "card" : "mpesa";
+    const paymentReference =
+      finalOrder.payment_reference ?? finalOrder.kopo_kopo_ref ?? null;
+    const useMock =
+      env.useMockGateway ||
+      !env.kopoKopoClientId ||
+      !env.kopoKopoClientSecret;
+
+    let refundGatewayRef: string | null = null;
+
+    if (refundAmount > 0) {
+      if (useMock) {
+        refundGatewayRef = `K2REFUNDMOCK-${finalOrder.short_code.toUpperCase()}`;
+        console.log(
+          `[MOCK REFUND] Refunded KES ${refundAmount} to original ${paymentMethod}`
+        );
+      } else {
+        // Kopo Kopo Reversal / B2C outbound refund to original payment method
+        const tokenRes = await fetch(`${env.kopoKopoBaseUrl}/oauth/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_id: env.kopoKopoClientId,
+            client_secret: env.kopoKopoClientSecret,
+            grant_type: "client_credentials",
+          }).toString(),
+        });
+        const tokenData = (await tokenRes.json()) as { access_token?: string };
+        if (!tokenRes.ok || !tokenData.access_token) {
+          res.status(502).json({
+            error: "Kopo Kopo authentication failed while issuing refund.",
+          });
+          return;
+        }
+
+        if (paymentMethod === "mpesa" && finalOrder.buyer_phone) {
+          const payRes = await fetch(`${env.kopoKopoBaseUrl}/api/v1/payments`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${tokenData.access_token}`,
+            },
+            body: JSON.stringify({
+              destination_type: "mobile_wallet",
+              destination_reference: `+${finalOrder.buyer_phone}`,
+              amount: { currency: "KES", value: refundAmount },
+              metadata: {
+                order_id: finalOrder.id,
+                short_code: finalOrder.short_code,
+                payment_reference: paymentReference,
+                refund_reason: reason,
+              },
+            }),
+          });
+          refundGatewayRef =
+            payRes.headers.get("location")?.split("/").pop() ??
+            paymentReference;
+        } else {
+          // TODO: Live Kopo Kopo Card Reversal API using paymentReference
+          refundGatewayRef = paymentReference;
+        }
+      }
+
+      const serviceSupabase = createSupabaseClient();
+      await serviceSupabase.rpc("log_order_event", {
+        p_order_id: finalOrder.id,
+        p_event_type: "refund_to_original_method",
+        p_metadata: {
+          short_code: finalOrder.short_code,
+          payment_method: paymentMethod,
+          payment_reference: paymentReference,
+          buyer_phone: finalOrder.buyer_phone,
+          refund_amount: refundAmount,
+          refund_gateway_ref: refundGatewayRef,
+        },
+      });
+    }
+
     res.json({
       ok: true,
-      order: rejectedOrder as Order,
+      refund_method: paymentMethod,
+      refund_amount: refundAmount,
+      refund_reference: refundGatewayRef,
+      order: finalOrder,
     });
   } catch (err) {
     res.status(500).json({

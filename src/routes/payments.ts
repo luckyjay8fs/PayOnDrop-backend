@@ -10,6 +10,7 @@ import type { Order } from "../types/order.js";
 interface StkPushBody {
   short_code?: string;
   buyer_phone?: string;
+  payment_method?: "mpesa" | "card";
 }
 
 export const paymentsRouter = Router();
@@ -155,6 +156,8 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     const releasePin = crypto.randomInt(1000, 10000).toString();
     const pinHash = hashPin(releasePin);
 
+    const paymentMethod = body.payment_method === "card" ? "card" : "mpesa";
+
     const { data: updatedOrder, error: rpcError } = await supabase.rpc(
       "pay_order",
       {
@@ -163,6 +166,8 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
         p_pin_hash: pinHash,
         p_kopo_kopo_ref: kopoKopoRef,
         p_gateway_fee: Number(typedOrder.gateway_fee),
+        p_payment_method: paymentMethod,
+        p_payment_reference: kopoKopoRef,
       }
     );
 
@@ -191,10 +196,11 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     const sellerPhone =
       (sellerProfile as { mpesa_phone?: string | null } | null)?.mpesa_phone ??
       null;
+    let sellerSmsResult = null;
     if (sellerPhone) {
-      await sendSms(
+      sellerSmsResult = await sendSms(
         sellerPhone,
-        `PayOnDrop: Funds Secured — Dispatch Rider for ${finalOrder.item_name} (p/${finalOrder.short_code}).`
+        `PayOnDrop: Payment secured in escrow for Order #${finalOrder.short_code} (KES ${Number(finalOrder.item_price)}). You may now dispatch your rider from your dashboard.`
       );
     }
 
@@ -203,7 +209,7 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
         `[PayOnDrop Mock SMS -> Buyer +${normalizedPhone}] p/${finalOrder.short_code} Release PIN: ${releasePin}`
       );
       console.log(
-        `[PayOnDrop Seller Alert] Funds Secured — Dispatch Rider for p/${finalOrder.short_code}`
+        `[PayOnDrop Mock SMS -> Seller ${sellerPhone ?? "unknown"}] PayOnDrop: Payment secured in escrow for Order #${finalOrder.short_code} (KES ${Number(finalOrder.item_price)}). You may now dispatch your rider from your dashboard.`
       );
     }
 
@@ -211,6 +217,17 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
       p_order_id: finalOrder.id,
       p_event_type: "pin_sent",
       p_metadata: { buyer_phone: normalizedPhone, sms: buyerSms },
+    });
+
+    await supabase.rpc("log_order_event", {
+      p_order_id: finalOrder.id,
+      p_event_type: "seller_notified_paid",
+      p_metadata: {
+        seller_phone: sellerPhone,
+        payment_method: paymentMethod,
+        payment_reference: kopoKopoRef,
+        sms: sellerSmsResult,
+      },
     });
 
     res.json({

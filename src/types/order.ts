@@ -1,4 +1,6 @@
 export type FeePayer = "buyer" | "seller" | "split";
+export type PaymentMethod = "mpesa" | "card";
+export type PayoutChannel = "mpesa" | "airtel_money" | "card_bank";
 
 export type OrderStatus =
   | "requested"
@@ -49,6 +51,8 @@ export interface Order {
   pin_attempts?: number;
   status: OrderStatus;
   kopo_kopo_ref?: string | null;
+  payment_method?: PaymentMethod;
+  payment_reference?: string | null;
   rejection_reason?: string | null;
   grace_expires_at?: string | null;
   dispatched_at?: string | null;
@@ -65,10 +69,13 @@ export interface WalletTransaction {
     | "escrow_release"
     | "delivery_compensation"
     | "refund"
+    | "refund_to_original_method"
     | "withdrawal"
     | "platform_fee"
     | "admin_sweep";
   amount: number;
   status: "completed" | "pending";
+  payout_channel?: PayoutChannel | null;
+  payout_destination?: string | null;
   created_at: string;
 }
