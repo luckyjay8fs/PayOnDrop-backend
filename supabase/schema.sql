@@ -66,7 +66,7 @@ create table if not exists public.wallet_transactions (
   user_id uuid references auth.users(id) on delete cascade,
   order_id uuid references public.orders(id) on delete set null,
   type text not null check (
-    type in ('escrow_release', 'delivery_compensation', 'refund', 'withdrawal', 'platform_fee')
+    type in ('escrow_release', 'delivery_compensation', 'refund', 'withdrawal', 'platform_fee', 'admin_sweep')
   ),
   amount numeric(12, 2) not null check (amount >= 0),
   status text not null default 'completed' check (status in ('completed', 'pending')),
@@ -517,7 +517,7 @@ begin
   where id = 1;
 
   insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-  values (v_user_id, null, 'withdrawal', v_sweep, 'completed');
+  values (v_user_id, null, 'admin_sweep', v_sweep, 'completed');
 
   return v_sweep;
 end;

@@ -17,6 +17,8 @@ export function getBackendEnv() {
     process.env.SUPABASE_ANON_KEY ??
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ??
     "";
+  const supabaseServiceRoleKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "";
 
   const isSupabaseConfigured =
     Boolean(supabaseUrl && supabaseAnonKey) &&
@@ -28,6 +30,7 @@ export function getBackendEnv() {
     frontendUrl,
     supabaseUrl,
     supabaseAnonKey,
+    supabaseServiceRoleKey,
     isSupabaseConfigured,
     intasendPublishableKey: process.env.INTASEND_PUBLISHABLE_KEY ?? "",
     intasendSecretKey: process.env.INTASEND_SECRET_KEY ?? "",

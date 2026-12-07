@@ -16,3 +16,21 @@ export function createSupabaseClient(accessToken?: string) {
     },
   });
 }
+
+export function createServiceRoleClient() {
+  const {
+    supabaseUrl,
+    supabaseAnonKey,
+    supabaseServiceRoleKey,
+    isSupabaseConfigured,
+  } = getBackendEnv();
+  if (!isSupabaseConfigured) {
+    throw new Error("Supabase is not configured.");
+  }
+  return createClient(supabaseUrl, supabaseServiceRoleKey || supabaseAnonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
+}
