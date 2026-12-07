@@ -1,6 +1,10 @@
 import { Router, type Request, type Response } from "express";
 import { getBackendEnv } from "../config/env.js";
-import { generateShortCode, normalizeKenyanPhone } from "../lib/escrow.js";
+import {
+  formatOrderNumber,
+  generateShortCode,
+  normalizeKenyanPhone,
+} from "../lib/escrow.js";
 import { calculateServerOrderAmounts } from "../lib/fees.js";
 import { MAX_PIN_ATTEMPTS, verifyPinHash } from "../lib/pin.js";
 import {
@@ -407,6 +411,7 @@ ordersRouter.post("/reject", async (req, res) => {
               metadata: {
                 order_id: finalOrder.id,
                 short_code: finalOrder.short_code,
+                order_number: formatOrderNumber(finalOrder.short_code),
                 payment_reference: paymentReference,
                 refund_reason: reason,
               },
@@ -482,8 +487,7 @@ ordersRouter.post("/not-received", async (req, res) => {
     }
 
     const typedOrder = updatedOrder as Order;
-    const sellerAlert =
-      "PayOnDrop: Buyer reported item not received. Complete delivery within 12 hours or the order will auto-refund.";
+    const sellerAlert = `PayOnDrop: Buyer reported Order #${typedOrder.short_code} not delivered. Complete delivery within 12 hours or the order will auto-refund.`;
 
     const serviceClient = createServiceRoleClient();
     const { data: sellerProfile } = await serviceClient

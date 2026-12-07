@@ -606,11 +606,11 @@ begin
     status = 'not_received',
     grace_expires_at = now() + interval '12 hours'
   where short_code = p_short_code
-    and status = 'dispatched'
+    and status in ('paid_held', 'dispatched')
   returning * into v_order;
 
   if not found then
-    raise exception 'Order not found or not currently in dispatched state.';
+    raise exception 'Order not found or cannot report non-delivery in its current state.';
   end if;
 
   insert into public.order_events (order_id, event_type, metadata)

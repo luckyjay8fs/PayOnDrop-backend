@@ -42,6 +42,10 @@ export function normalizeKenyanPhone(raw: string): string | null {
 
 const SHORT_CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
 
+export function formatOrderNumber(shortCode: string): string {
+  return `POD-${shortCode.trim().toUpperCase()}`;
+}
+
 export function generateShortCode(length = 6): string {
   let code = "";
   for (let i = 0; i < length; i += 1) {

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { getBackendEnv } from "../config/env.js";
-import { normalizeKenyanPhone } from "../lib/escrow.js";
+import { formatOrderNumber, normalizeKenyanPhone } from "../lib/escrow.js";
 import { hashPin } from "../lib/pin.js";
 import { createSupabaseClient } from "../lib/supabase.js";
 import { sendBuyerPinSms, sendSms } from "../services/sms.js";
@@ -131,6 +131,7 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
             metadata: {
               short_code: typedOrder.short_code,
               order_id: typedOrder.id,
+              order_number: formatOrderNumber(typedOrder.short_code),
             },
           }),
         }
