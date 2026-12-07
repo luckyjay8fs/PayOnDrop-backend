@@ -27,15 +27,15 @@ describe("backend calculatePlatformFee & calculateEscrowBreakdown", () => {
     assert.equal(result.sellerPayoutKes, 500);
   });
 
-  it("computes Kopo Kopo 0.55% pass-through + 0.8% platform fee", () => {
+  it("computes Kopo Kopo 0.55% pass-through + buyer-paid 0.8% platform fee", () => {
     const result = calculateEscrowBreakdown(5000, 100);
     assert.equal(result.platformFeeKes, 40);
     assert.equal(result.gatewayFeeKes, 29);
-    assert.equal(result.buyerTotalKes, 5129);
-    assert.equal(result.sellerPayoutKes, 5060);
+    assert.equal(result.buyerTotalKes, 5169);
+    assert.equal(result.sellerPayoutKes, 5100);
   });
 
-  it("computes server-only Kopo Kopo pass-through & 0.8% platform fees via lib/fees.ts", () => {
+  it("computes server-only Kopo Kopo pass-through & buyer-paid 0.8% platform fees via lib/fees.ts", () => {
     assert.equal(calculateServerFee(499), 0);
     assert.equal(calculateServerFee(500), 4);
     assert.equal(calculateServerFee(5000), 40);
@@ -49,8 +49,8 @@ describe("backend calculatePlatformFee & calculateEscrowBreakdown", () => {
     const amounts = calculateServerOrderAmounts(2000, 500);
     assert.equal(amounts.platformFeeKes, 16); // 0.8% of 2000
     assert.equal(amounts.gatewayFeeKes, 14); // ceil(2500 * 0.0055)
-    assert.equal(amounts.buyerTotalKes, 2514); // 2000 + 500 + 14
-    assert.equal(amounts.sellerPayoutKes, 2484); // 2500 - 16
+    assert.equal(amounts.buyerTotalKes, 2530); // 2000 + 500 + 14 + 16
+    assert.equal(amounts.sellerPayoutKes, 2500); // 2000 + 500
   });
 });
 

@@ -16,9 +16,7 @@ export async function triggerAutomatedSplitPayout(
 ): Promise<SplitPayoutResult> {
   const sellerPayoutKes = Math.max(
     0,
-    Number(order.item_price) +
-      Number(order.delivery_fee) -
-      Number(order.platform_fee)
+    Number(order.item_price) + Number(order.delivery_fee)
   );
   const result: SplitPayoutResult = {
     status: "credited_to_wallet",

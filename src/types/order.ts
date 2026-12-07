@@ -20,6 +20,13 @@ export interface Profile {
   updated_at: string;
 }
 
+export interface OrderItem {
+  name: string;
+  price: number;
+  description?: string | null;
+  images?: string[];
+}
+
 export interface Order {
   id: string;
   short_code: string;
@@ -30,6 +37,7 @@ export interface Order {
   item_name: string;
   item_description?: string | null;
   item_images?: string[];
+  order_items?: OrderItem[];
   item_price: number;
   delivery_fee: number;
   platform_fee: number;
@@ -39,6 +47,7 @@ export interface Order {
   pin_attempts?: number;
   status: OrderStatus;
   kopo_kopo_ref?: string | null;
+  rejection_reason?: string | null;
   dispatched_at?: string | null;
   completed_at?: string | null;
   created_at: string;

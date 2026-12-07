@@ -37,6 +37,7 @@ create table if not exists public.orders (
   item_name text not null,
   item_description text,
   item_images text[] not null default '{}',
+  order_items jsonb not null default '[]'::jsonb,
   item_price numeric(12, 2) not null check (item_price > 0),
   delivery_fee numeric(12, 2) not null default 0 check (delivery_fee >= 0),
   platform_fee numeric(12, 2) not null default 0 check (platform_fee >= 0),
@@ -48,6 +49,7 @@ create table if not exists public.orders (
     status in ('requested', 'link_sent', 'paid_held', 'dispatched', 'completed', 'rejected', 'expired')
   ),
   kopo_kopo_ref text,
+  rejection_reason text,
   dispatched_at timestamptz,
   completed_at timestamptz,
   created_at timestamptz not null default now(),
@@ -329,7 +331,7 @@ begin
     raise exception 'Order not found, not dispatched, or max PIN attempts exceeded.';
   end if;
 
-  v_seller_credit := greatest(0, v_order.item_price + v_order.delivery_fee - v_order.platform_fee);
+  v_seller_credit := greatest(0, v_order.item_price + v_order.delivery_fee);
 
   update public.profiles
   set wallet_balance = wallet_balance + v_seller_credit
@@ -365,7 +367,8 @@ $$;
 -- Controlled RPC: Buyer rejects item at gate (dispatched -> rejected, buyer gets item_price, seller gets delivery_fee, platform_fee = 0)
 create or replace function public.reject_order_at_gate(
   p_short_code text,
-  p_buyer_user_id uuid default null
+  p_buyer_user_id uuid default null,
+  p_rejection_reason text default null
 )
 returns public.orders
 language plpgsql
@@ -375,17 +378,32 @@ as $$
 declare
   v_order public.orders;
   v_buyer_id uuid;
+  v_reason text;
 begin
+  v_reason := trim(coalesce(p_rejection_reason, ''));
+  if length(v_reason) < 3 then
+    raise exception 'A reason for rejection (at least 3 characters) is required before refunding.';
+  end if;
+
   update public.orders
   set
     status = 'rejected',
-    platform_fee = 0
+    rejection_reason = v_reason
   where short_code = p_short_code
     and status in ('paid_held', 'dispatched')
   returning * into v_order;
 
   if not found then
     raise exception 'Order not found or cannot be rejected in its current state.';
+  end if;
+
+  if v_order.platform_fee > 0 then
+    update public.platform_ledger
+    set platform_revenue_balance = platform_revenue_balance + v_order.platform_fee
+    where id = 1;
+
+    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
+    values (null, v_order.id, 'platform_fee', v_order.platform_fee, 'completed');
   end if;
 
   if v_order.delivery_fee > 0 then
@@ -422,6 +440,7 @@ begin
     jsonb_build_object(
       'short_code', p_short_code,
       'buyer_id', v_buyer_id,
+      'rejection_reason', v_reason,
       'delivery_compensation', v_order.delivery_fee,
       'refund_amount', v_order.item_price
     )
@@ -524,7 +543,7 @@ $$;
 grant execute on function public.pay_order(text, text, text, text, numeric) to anon, authenticated;
 grant execute on function public.record_failed_pin_attempt(text, text) to anon, authenticated;
 grant execute on function public.complete_order_with_pin(text, text) to anon, authenticated;
-grant execute on function public.reject_order_at_gate(text, uuid) to anon, authenticated;
+grant execute on function public.reject_order_at_gate(text, uuid, text) to anon, authenticated;
 grant execute on function public.request_wallet_withdrawal(numeric) to authenticated;
 grant execute on function public.admin_sweep_platform_revenue(numeric) to authenticated;
 grant execute on function public.log_order_event(uuid, text, jsonb) to anon, authenticated;

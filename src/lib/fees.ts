@@ -52,7 +52,8 @@ export function calculateServerOrderAmounts(
     subtotalKes,
     gatewayFeeKes,
     platformFeeKes,
-    buyerTotalKes: safeItemPrice + safeDeliveryFee + gatewayFeeKes,
-    sellerPayoutKes: Math.max(0, subtotalKes - platformFeeKes),
+    buyerTotalKes:
+      safeItemPrice + safeDeliveryFee + gatewayFeeKes + platformFeeKes,
+    sellerPayoutKes: subtotalKes,
   };
 }

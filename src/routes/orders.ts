@@ -6,7 +6,7 @@ import { MAX_PIN_ATTEMPTS, verifyPinHash } from "../lib/pin.js";
 import { createSupabaseClient } from "../lib/supabase.js";
 import { triggerAutomatedSplitPayout } from "../services/payout.js";
 import { sendRiderDispatchSms } from "../services/sms.js";
-import type { FeePayer, Order } from "../types/order.js";
+import type { FeePayer, Order, OrderItem } from "../types/order.js";
 
 export const ordersRouter = Router();
 
@@ -14,6 +14,7 @@ interface CreateOrderBody {
   item_name?: string;
   item_description?: string;
   item_images?: string[];
+  items?: OrderItem[];
   item_price?: number;
   price_kes?: number;
   delivery_fee?: number;
@@ -48,14 +49,6 @@ async function handleCreateOrder(req: Request, res: Response) {
     }
 
     const body = (req.body ?? {}) as CreateOrderBody;
-    const itemName = body.item_name?.trim() ?? "";
-    const itemDescription = body.item_description?.trim() ?? null;
-    const itemImages = Array.isArray(body.item_images)
-      ? body.item_images.filter(
-          (url): url is string => typeof url === "string" && url.trim().length > 0
-        )
-      : [];
-    const itemPrice = Number(body.item_price ?? body.price_kes);
     const deliveryFee = Number(
       body.delivery_fee ?? body.delivery_fee_kes ?? 0
     );
@@ -64,22 +57,77 @@ async function handleCreateOrder(req: Request, res: Response) {
         ? body.fee_payer
         : "buyer";
 
-    if (!itemName) {
-      res.status(400).json({ error: "Item name is required." });
-      return;
-    }
-
-    if (!Number.isFinite(itemPrice) || itemPrice <= 0) {
-      res.status(400).json({ error: "Item price must be greater than KES 0." });
-      return;
-    }
-
     if (!Number.isFinite(deliveryFee) || deliveryFee < 0) {
       res.status(400).json({ error: "Delivery fee cannot be negative." });
       return;
     }
 
-    // Strictly compute platform_fee and gateway_fee on the server
+    let itemName = body.item_name?.trim() ?? "";
+    let itemDescription = body.item_description?.trim() ?? null;
+    let itemImages = Array.isArray(body.item_images)
+      ? body.item_images.filter(
+          (url): url is string => typeof url === "string" && url.trim().length > 0
+        )
+      : [];
+    let itemPrice = Number(body.item_price ?? body.price_kes);
+    let orderItems: OrderItem[] = [];
+
+    if (Array.isArray(body.items) && body.items.length > 0) {
+      const normalizedItems: OrderItem[] = [];
+      for (const rawItem of body.items) {
+        const name = rawItem?.name?.trim() ?? "";
+        const price = Math.round(Number(rawItem?.price));
+        if (!name) {
+          res.status(400).json({ error: "Each item must have a name." });
+          return;
+        }
+        if (!Number.isFinite(price) || price <= 0) {
+          res.status(400).json({
+            error: `Item "${name}" must have a price greater than KES 0.`,
+          });
+          return;
+        }
+        const images = Array.isArray(rawItem.images)
+          ? rawItem.images.filter(
+              (u): u is string => typeof u === "string" && u.trim().length > 0
+            )
+          : [];
+        normalizedItems.push({
+          name,
+          price,
+          description: rawItem.description?.trim() || null,
+          images,
+        });
+      }
+
+      orderItems = normalizedItems;
+      itemPrice = normalizedItems.reduce((sum, it) => sum + it.price, 0);
+      itemName =
+        normalizedItems.length === 1
+          ? normalizedItems[0].name
+          : normalizedItems.length <= 3
+            ? normalizedItems.map((it) => it.name).join(", ")
+            : `${normalizedItems[0].name} + ${normalizedItems.length - 1} more`;
+      if (!itemDescription) {
+        itemDescription = `${normalizedItems.length} item${normalizedItems.length === 1 ? "" : "s"} bundled`;
+      }
+      if (itemImages.length === 0) {
+        itemImages = normalizedItems.flatMap((it) => it.images ?? []);
+      }
+    } else {
+      if (!itemName) {
+        res.status(400).json({ error: "Item name is required." });
+        return;
+      }
+      if (!Number.isFinite(itemPrice) || itemPrice <= 0) {
+        res
+          .status(400)
+          .json({ error: "Item price must be greater than KES 0." });
+        return;
+      }
+    }
+
+    // Strictly compute platform_fee (0.8% of grand items total) and gateway_fee on the server
     const amounts = calculateServerOrderAmounts(itemPrice, deliveryFee);
 
     let insertedOrder: Order | null = null;
@@ -95,6 +143,7 @@ async function handleCreateOrder(req: Request, res: Response) {
           item_name: itemName,
           item_description: itemDescription,
           item_images: itemImages,
+          order_items: orderItems,
           item_price: amounts.itemPriceKes,
           delivery_fee: amounts.deliveryFeeKes,
           platform_fee: amounts.platformFeeKes,
@@ -250,10 +299,21 @@ ordersRouter.post("/reject", async (req, res) => {
       return;
     }
 
-    const { short_code } = (req.body ?? {}) as { short_code?: string };
+    const { short_code, rejection_reason } = (req.body ?? {}) as {
+      short_code?: string;
+      rejection_reason?: string;
+    };
     const shortCode = short_code?.trim();
+    const reason = rejection_reason?.trim() ?? "";
     if (!shortCode) {
       res.status(400).json({ error: "Missing order short_code." });
+      return;
+    }
+
+    if (reason.length < 3) {
+      res.status(400).json({
+        error: "Please provide a reason for rejecting this item before refunding.",
+      });
       return;
     }
 
@@ -274,6 +334,7 @@ ordersRouter.post("/reject", async (req, res) => {
       {
         p_short_code: shortCode,
         p_buyer_user_id: buyerUserId,
+        p_rejection_reason: reason,
       }
     );
 

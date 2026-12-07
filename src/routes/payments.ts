@@ -67,7 +67,8 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     const checkoutTotalKes =
       Number(typedOrder.item_price) +
       Number(typedOrder.delivery_fee) +
-      Number(typedOrder.gateway_fee);
+      Number(typedOrder.gateway_fee) +
+      Number(typedOrder.platform_fee);
 
     const useMock =
       env.useMockGateway ||

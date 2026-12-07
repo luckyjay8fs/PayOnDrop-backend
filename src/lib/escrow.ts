@@ -19,8 +19,8 @@ export function calculateEscrowBreakdown(
     subtotalKes,
     gatewayFeeKes,
     platformFeeKes,
-    buyerTotalKes: safePrice + safeDelivery + gatewayFeeKes,
-    sellerPayoutKes: Math.max(0, subtotalKes - platformFeeKes),
+    buyerTotalKes: safePrice + safeDelivery + gatewayFeeKes + platformFeeKes,
+    sellerPayoutKes: subtotalKes,
   };
 }
 
