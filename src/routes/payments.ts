@@ -11,6 +11,8 @@ interface StkPushBody {
   short_code?: string;
   buyer_phone?: string;
   payment_method?: PaymentMethod;
+  cardholder_name?: string;
+  buyer_email?: string;
 }
 
 function resolvePaymentChannel(method: PaymentMethod): string {
@@ -82,6 +84,17 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
       Number(typedOrder.delivery_fee) +
       Number(typedOrder.gateway_fee) +
       Number(typedOrder.platform_fee);
+
+    if (paymentMethod === "card") {
+      if (!body.cardholder_name?.trim() || !body.buyer_email?.trim()) {
+        res.status(400).json({
+          error: "Cardholder full name and email are required for card checkout.",
+        });
+        return;
+      }
+      // TODO: For live card acquiring, initialize Paystack / Flutterwave / Pesapal
+      // hosted checkout and return { ok: true, checkout_url } before settling via webhook.
+    }
 
     const useMock =
       env.useMockGateway ||
