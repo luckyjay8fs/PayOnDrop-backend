@@ -46,10 +46,21 @@ create table if not exists public.orders (
   pin_hash text,
   pin_attempts integer not null default 0 check (pin_attempts >= 0),
   status text not null default 'link_sent' check (
-    status in ('requested', 'link_sent', 'paid_held', 'dispatched', 'completed', 'rejected', 'expired')
+    status in (
+      'requested',
+      'link_sent',
+      'paid_held',
+      'dispatched',
+      'completed',
+      'rejected',
+      'not_received',
+      'refunded',
+      'expired'
+    )
   ),
   kopo_kopo_ref text,
   rejection_reason text,
+  grace_expires_at timestamptz,
   dispatched_at timestamptz,
   completed_at timestamptz,
   created_at timestamptz not null default now(),
@@ -286,7 +297,7 @@ begin
   update public.orders
   set pin_attempts = pin_attempts + 1
   where short_code = p_short_code
-    and status = 'dispatched'
+    and status in ('dispatched', 'not_received')
   returning * into v_order;
 
   if not found then
@@ -320,10 +331,12 @@ begin
   set
     status = 'completed',
     completed_at = now(),
+    pin_hash = null,
     rider_phone = coalesce(rider_phone, p_rider_phone),
     pin_attempts = pin_attempts + 1
   where short_code = p_short_code
-    and status = 'dispatched'
+    and status in ('dispatched', 'not_received')
+    and (status = 'dispatched' or grace_expires_at is null or grace_expires_at > now())
     and pin_attempts < 3
   returning * into v_order;
 
@@ -388,6 +401,7 @@ begin
   update public.orders
   set
     status = 'rejected',
+    pin_hash = null,
     rejection_reason = v_reason
   where short_code = p_short_code
     and status in ('paid_held', 'dispatched')
@@ -540,6 +554,42 @@ begin
 end;
 $$;
 
+-- Controlled RPC: Buyer reports item not received (dispatched -> not_received with 12h grace window)
+create or replace function public.report_order_not_received(p_short_code text)
+returns public.orders
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders;
+begin
+  update public.orders
+  set
+    status = 'not_received',
+    grace_expires_at = now() + interval '12 hours'
+  where short_code = p_short_code
+    and status = 'dispatched'
+  returning * into v_order;
+
+  if not found then
+    raise exception 'Order not found or not currently in dispatched state.';
+  end if;
+
+  insert into public.order_events (order_id, event_type, metadata)
+  values (
+    v_order.id,
+    'not_received_reported',
+    jsonb_build_object(
+      'short_code', p_short_code,
+      'grace_expires_at', v_order.grace_expires_at
+    )
+  );
+
+  return v_order;
+end;
+$$;
+
 -- Controlled RPC: Hourly auto-release for stale dispatched orders (24-48h with no rejection)
 create or replace function public.auto_release_stale_orders(p_hours integer default 24)
 returns setof public.orders
@@ -567,7 +617,8 @@ begin
     update public.orders
     set
       status = 'completed',
-      completed_at = now()
+      completed_at = now(),
+      pin_hash = null
     where id = v_order.id
     returning * into v_order;
 
@@ -614,6 +665,7 @@ grant execute on function public.reject_order_at_gate(text, uuid, text) to anon,
 grant execute on function public.request_wallet_withdrawal(numeric) to authenticated;
 grant execute on function public.admin_sweep_platform_revenue(numeric) to authenticated;
 grant execute on function public.auto_release_stale_orders(integer) to anon, authenticated;
+grant execute on function public.report_order_not_received(text) to anon, authenticated;
 grant execute on function public.log_order_event(uuid, text, jsonb) to anon, authenticated;
 
 -- Supabase Storage bucket for item-images

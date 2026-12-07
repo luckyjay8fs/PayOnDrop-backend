@@ -3,9 +3,12 @@ import { getBackendEnv } from "../config/env.js";
 import { generateShortCode, normalizeKenyanPhone } from "../lib/escrow.js";
 import { calculateServerOrderAmounts } from "../lib/fees.js";
 import { MAX_PIN_ATTEMPTS, verifyPinHash } from "../lib/pin.js";
-import { createSupabaseClient } from "../lib/supabase.js";
+import {
+  createServiceRoleClient,
+  createSupabaseClient,
+} from "../lib/supabase.js";
 import { triggerAutomatedSplitPayout } from "../services/payout.js";
-import { sendRiderDispatchSms } from "../services/sms.js";
+import { sendRiderDispatchSms, sendSms } from "../services/sms.js";
 import type { FeePayer, Order, OrderItem } from "../types/order.js";
 
 export const ordersRouter = Router();
@@ -357,6 +360,73 @@ ordersRouter.post("/reject", async (req, res) => {
   }
 });
 
+ordersRouter.post("/not-received", async (req, res) => {
+  try {
+    const env = getBackendEnv();
+    if (!env.isSupabaseConfigured) {
+      res.status(500).json({ error: "Supabase is not configured." });
+      return;
+    }
+
+    const { short_code } = (req.body ?? {}) as { short_code?: string };
+    const shortCode = short_code?.trim();
+    if (!shortCode) {
+      res.status(400).json({ error: "Missing order short_code." });
+      return;
+    }
+
+    const supabase = createSupabaseClient();
+    const { data: updatedOrder, error } = await supabase.rpc(
+      "report_order_not_received",
+      { p_short_code: shortCode }
+    );
+
+    if (error || !updatedOrder) {
+      res.status(400).json({
+        error:
+          error?.message ??
+          "Order must be in dispatched state to report not received.",
+      });
+      return;
+    }
+
+    const typedOrder = updatedOrder as Order;
+    const sellerAlert =
+      "PayOnDrop: Buyer reported item not received. Complete delivery within 12 hours or the order will auto-refund.";
+
+    const serviceClient = createServiceRoleClient();
+    const { data: sellerProfile } = await serviceClient
+      .from("profiles")
+      .select("mpesa_phone")
+      .eq("id", typedOrder.seller_id)
+      .maybeSingle();
+
+    const sellerPhone =
+      (sellerProfile as { mpesa_phone?: string | null } | null)?.mpesa_phone ??
+      null;
+
+    if (env.useMockGateway || !env.atApiKey) {
+      console.log(
+        `[PayOnDrop Mock SMS -> Seller ${sellerPhone ? `+${sellerPhone}` : typedOrder.seller_id}] ${sellerAlert}`
+      );
+    } else if (sellerPhone) {
+      await sendSms(sellerPhone, sellerAlert);
+    }
+
+    res.json({
+      ok: true,
+      order: typedOrder,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : "Unexpected error reporting item not received.",
+    });
+  }
+});
+
 ordersRouter.post("/verify-pin", async (req, res) => {
   try {
     const env = getBackendEnv();
@@ -415,9 +485,25 @@ ordersRouter.post("/verify-pin", async (req, res) => {
       return;
     }
 
-    if (typedOrder.status !== "dispatched") {
+    if (
+      typedOrder.status !== "dispatched" &&
+      typedOrder.status !== "not_received"
+    ) {
       res.status(409).json({
-        error: "Order must be in dispatched state before verifying delivery PIN.",
+        error:
+          "Order must be in dispatched or not_received state before verifying delivery PIN.",
+      });
+      return;
+    }
+
+    if (
+      typedOrder.status === "not_received" &&
+      typedOrder.grace_expires_at &&
+      new Date(typedOrder.grace_expires_at).getTime() <= Date.now()
+    ) {
+      res.status(409).json({
+        error:
+          "The 12-hour grace period has expired. This order is queued for auto-refund.",
       });
       return;
     }

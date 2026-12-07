@@ -7,6 +7,8 @@ export type OrderStatus =
   | "dispatched"
   | "completed"
   | "rejected"
+  | "not_received"
+  | "refunded"
   | "expired";
 
 export interface Profile {
@@ -48,6 +50,7 @@ export interface Order {
   status: OrderStatus;
   kopo_kopo_ref?: string | null;
   rejection_reason?: string | null;
+  grace_expires_at?: string | null;
   dispatched_at?: string | null;
   completed_at?: string | null;
   created_at: string;
