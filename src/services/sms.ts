@@ -121,7 +121,7 @@ export function buildRiderDispatchMessage(params: {
   shortCode: string;
   verifyUrl: string;
 }): string {
-  return `PayOnDrop Delivery: Order #${params.shortCode} (${params.itemName}) has been dispatched. Open ${params.verifyUrl} upon delivery to enter the buyer's 4-digit Release PIN.`;
+  return `PayOnDrop Delivery: Order #${params.shortCode} (${params.itemName}) has been dispatched. Open ${params.verifyUrl} upon delivery to enter the buyer's 5-digit Release PIN.`;
 }
 
 export async function sendBuyerPinSms(params: {

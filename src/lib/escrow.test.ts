@@ -68,12 +68,12 @@ describe("backend normalizeKenyanPhone", () => {
 });
 
 describe("backend pin hashing", () => {
-  it("hashes 4-digit PINs with SHA-256 and verifies in constant time", () => {
-    const hash = hashPin("4829");
+  it("hashes 5-digit PINs with SHA-256 and verifies in constant time", () => {
+    const hash = hashPin("48219");
     assert.equal(hash.length, 64);
-    assert.equal(verifyPinHash("4829", hash), true);
-    assert.equal(verifyPinHash("0000", hash), false);
-    assert.equal(verifyPinHash("4829", null), false);
+    assert.equal(verifyPinHash("48219", hash), true);
+    assert.equal(verifyPinHash("00000", hash), false);
+    assert.equal(verifyPinHash("48219", null), false);
   });
 });
 
@@ -82,9 +82,9 @@ describe("backend SMS templates", () => {
     const msg = buildBuyerPinMessage({
       itemName: "Sneakers",
       shortCode: "8492a",
-      releasePin: "4829",
+      releasePin: "48219",
     });
-    assert.match(msg, /4829/);
+    assert.match(msg, /48219/);
     assert.match(msg, /p\/8492a/);
   });
 

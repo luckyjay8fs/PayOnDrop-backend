@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 export const MAX_PIN_ATTEMPTS = 3;
 
 /**
- * Computes the SHA-256 hex digest of a 4-digit release PIN,
+ * Computes the SHA-256 hex digest of a 5-digit release PIN,
  * matching pgcrypto's `encode(digest(pin, 'sha256'), 'hex')`.
  */
 export function hashPin(pin: string): string {
@@ -11,7 +11,7 @@ export function hashPin(pin: string): string {
 }
 
 /**
- * Constant-time comparison between a plaintext 4-digit PIN and a stored SHA-256 hex hash.
+ * Constant-time comparison between a plaintext 5-digit PIN and a stored SHA-256 hex hash.
  */
 export function verifyPinHash(pin: string, expectedHash: string | null | undefined): boolean {
   if (!expectedHash) return false;

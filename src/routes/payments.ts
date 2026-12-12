@@ -9,7 +9,7 @@ import {
 } from "../lib/escrow.js";
 import { hashPin } from "../lib/pin.js";
 import { createSupabaseClient } from "../lib/supabase.js";
-import { sendBuyerPinSms, sendSms } from "../services/sms.js";
+import { sendSms } from "../services/sms.js";
 import { resolveRegisteredUserEmail, sendEmail } from "../services/email.js";
 import type { Order, PaymentMethod } from "../types/order.js";
 
@@ -189,8 +189,8 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
       };
     }
 
-    // Generate random 4-digit Release PIN and hash it with Node crypto (sha256)
-    const releasePin = crypto.randomInt(1000, 10000).toString();
+    // Generate random 5-digit Release PIN and hash it with Node crypto (sha256)
+    const releasePin = crypto.randomInt(10000, 100000).toString();
     const pinHash = hashPin(releasePin);
 
     const { data: updatedOrder, error: rpcError } = await supabase.rpc(
@@ -217,12 +217,6 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     }
 
     const finalOrder = updatedOrder as Order;
-    const buyerSms = await sendBuyerPinSms({
-      buyerPhone: normalizedPhone,
-      itemName: finalOrder.item_name,
-      shortCode: finalOrder.short_code,
-      releasePin,
-    });
 
     // Notify seller: "Payment secured in escrow"
     const { data: sellerProfile } = await supabase
@@ -244,9 +238,6 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
 
     if (useMock) {
       console.log(
-        `[PayOnDrop Mock SMS -> Buyer +${normalizedPhone}] p/${finalOrder.short_code} Release PIN: ${releasePin}`
-      );
-      console.log(
         `[PayOnDrop Mock SMS -> Seller ${sellerPhone ?? "unknown"}] PayOnDrop: Payment secured in escrow for Order #${finalOrder.short_code} (KES ${Number(finalOrder.item_price)}). You may now dispatch your order using your chosen delivery method.`
       );
     }
@@ -257,6 +248,12 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
       resolveRegisteredUserEmail(finalOrder.buyer_id),
     ]);
     const buyerEmail = body.buyer_email?.trim() || registeredBuyerEmail;
+
+    if (useMock) {
+      console.log(
+        `[PayOnDrop Mock Email -> Buyer ${buyerEmail ?? "signed-in-email"}] p/${finalOrder.short_code} 5-digit Release PIN: ${releasePin}`
+      );
+    }
 
     if (buyerEmail && buyerEmail !== finalOrder.buyer_email) {
       await supabase
@@ -275,17 +272,35 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     }
 
     if (buyerEmail) {
+      const orderUrl = `${env.frontendUrl.replace(/\/$/, "")}/p/${finalOrder.short_code}`;
       await sendEmail({
         to: buyerEmail,
-        subject: `Release PIN & Escrow Receipt — Order ${orderNo}`,
-        text: `PayOnDrop: Funds for Order ${orderNo} (${finalOrder.item_name}) are held safely in escrow. Your 4-digit Release PIN is ${releasePin}. Share this PIN ONLY after receiving and inspecting your order.`,
+        subject: `5-Digit Release PIN & Order Details — ${orderNo}`,
+        text: [
+          `PayOnDrop: Funds for Order ${orderNo} (${finalOrder.item_name}) are held safely in escrow.`,
+          ``,
+          `Order Number: ${orderNo}`,
+          `Item: ${finalOrder.item_name}`,
+          `Item Price: KES ${Number(finalOrder.item_price)}`,
+          `Delivery Fee: KES ${Number(finalOrder.delivery_fee)}`,
+          `Your 5-Digit Release PIN: ${releasePin}`,
+          ``,
+          `Delivery Timer: Once the seller confirms dispatch, your 48-hour delivery timer will start automatically on your order page.`,
+          `Order Link: ${orderUrl}`,
+          ``,
+          `Share your 5-digit Release PIN ONLY after receiving and inspecting your order.`,
+        ].join("\n"),
       });
     }
 
     await supabase.rpc("log_order_event", {
       p_order_id: finalOrder.id,
       p_event_type: "pin_sent",
-      p_metadata: { buyer_phone: normalizedPhone, sms: buyerSms },
+      p_metadata: {
+        channel: "email",
+        buyer_email: buyerEmail,
+        buyer_phone: normalizedPhone,
+      },
     });
 
     await supabase.rpc("log_order_event", {
@@ -303,7 +318,7 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
       ok: true,
       mode,
       gateway: gatewayPayload,
-      sms: buyerSms,
+      pin_channel: "email",
       ...(useMock ? { test_pin: releasePin } : {}),
       order: finalOrder,
     });
@@ -453,7 +468,7 @@ paymentsRouter.post(
         kopoKopoRef = `K2REPMOCK-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
       }
 
-      const releasePin = crypto.randomInt(1000, 10000).toString();
+      const releasePin = crypto.randomInt(10000, 100000).toString();
       const pinHash = hashPin(releasePin);
 
       const { data: updatedOrder, error: rpcError } = await supabase.rpc(
@@ -480,12 +495,6 @@ paymentsRouter.post(
       }
 
       const finalOrder = updatedOrder as Order;
-      const buyerSms = await sendBuyerPinSms({
-        buyerPhone: normalizedPhone,
-        itemName: finalOrder.item_name,
-        shortCode: finalOrder.short_code,
-        releasePin,
-      });
 
       const { data: sellerProfile } = await supabase
         .from("profiles")
@@ -517,10 +526,20 @@ paymentsRouter.post(
       }
 
       if (buyerEmail) {
+        const orderUrl = `${env.frontendUrl.replace(/\/$/, "")}/p/${finalOrder.short_code}`;
         await sendEmail({
           to: buyerEmail,
-          subject: `New Release PIN for Replacement — Order ${orderNo}`,
-          text: `PayOnDrop: Replacement delivery fee received for Order ${orderNo}. Your new 4-digit Release PIN is ${releasePin}. Share this PIN ONLY after receiving and inspecting your replacement order.`,
+          subject: `New 5-Digit Release PIN for Replacement — ${orderNo}`,
+          text: [
+            `PayOnDrop: Replacement delivery fee received for Order ${orderNo} (${finalOrder.item_name}).`,
+            ``,
+            `Order Number: ${orderNo}`,
+            `New 5-Digit Release PIN: ${releasePin}`,
+            `Delivery Timer: Once the seller confirms dispatch of the replacement, your 48-hour delivery timer will start automatically.`,
+            `Order Link: ${orderUrl}`,
+            ``,
+            `Share this PIN ONLY after receiving and inspecting your replacement order.`,
+          ].join("\n"),
         });
       }
 
@@ -528,7 +547,7 @@ paymentsRouter.post(
         ok: true,
         mode: useMock ? "mock" : "live",
         ...(useMock ? { test_pin: releasePin } : {}),
-        sms: buyerSms,
+        pin_channel: "email",
         order: finalOrder,
       });
     } catch (err) {

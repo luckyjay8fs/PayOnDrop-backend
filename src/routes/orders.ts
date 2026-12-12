@@ -328,7 +328,7 @@ ordersRouter.post("/dispatch", async (req, res) => {
       await sendEmail({
         to: buyerEmail,
         subject: `Order Dispatched — 48-Hour Delivery Window Started (${orderNo})`,
-        text: `PayOnDrop: Your Order ${orderNo} (${typedOrder.item_name}) has been dispatched.\n\n48-Hour Delivery Window Deadline: ${deadline48h}\nLive 48h Countdown & Order Page: ${orderUrl}\n\nInspect your order upon arrival before sharing your 4-digit Release PIN. If your order has not arrived before the 48 hours end, tap "Order Not Delivered" on your order page to start a 12-hour seller grace period (which triggers an automatic refund if still undelivered).`,
+        text: `PayOnDrop: Your Order ${orderNo} (${typedOrder.item_name}) has been dispatched.\n\n48-Hour Delivery Window Deadline: ${deadline48h}\nLive 48h Countdown & Order Page: ${orderUrl}\n\nInspect your order upon arrival before sharing your 5-digit Release PIN. If your order has not arrived before the 48 hours end, tap "Order Not Delivered" on your order page to start a 12-hour seller grace period (which triggers an automatic refund if still undelivered).`,
       });
     }
 
@@ -803,9 +803,9 @@ ordersRouter.post("/verify-pin", async (req, res) => {
       return;
     }
 
-    if (!/^\d{4}$/.test(pin)) {
+    if (!/^\d{5}$/.test(pin)) {
       res.status(400).json({
-        error: "Release PIN must be a 4-digit number.",
+        error: "Release PIN must be a 5-digit number.",
       });
       return;
     }
