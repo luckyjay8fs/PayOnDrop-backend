@@ -842,5 +842,5 @@ create policy "Authenticated users can upload item images"
   with check (bucket_id = 'item-images');
 
 -- Enable Supabase Realtime for orders and profiles
-alter publication supabase_realtime add table public.orders;
+alter publication supabase_realtime add table public.orders;2
 alter publication supabase_realtime add table public.profiles;
