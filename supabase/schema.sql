@@ -8,6 +8,10 @@ create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   full_name text,
   shop_name text,
+  business_name text,
+  business_category text,
+  business_description text,
+  business_gallery jsonb not null default '[]'::jsonb,
   mpesa_phone text check (mpesa_phone is null or mpesa_phone ~ '^254[71][0-9]{8}$'),
   wallet_balance numeric(12, 2) not null default 0 check (wallet_balance >= 0),
   role text not null default 'user' check (role in ('user', 'admin')),
@@ -67,6 +71,8 @@ create table if not exists public.orders (
   payment_amount numeric(12, 2),
   fx_rate numeric(12, 6),
   rejection_reason text,
+  delivery_window_hours integer not null default 48 check (delivery_window_hours between 2 and 336),
+  grace_period_hours integer not null default 12 check (grace_period_hours between 1 and 24),
   grace_expires_at timestamptz,
   dispatched_at timestamptz,
   completed_at timestamptz,
@@ -616,7 +622,7 @@ begin
   update public.orders
   set
     status = 'not_received',
-    grace_expires_at = now() + interval '12 hours'
+    grace_expires_at = now() + make_interval(hours => greatest(1, coalesce(grace_period_hours, 12)))
   where short_code = p_short_code
     and status in ('paid_held', 'dispatched')
   returning * into v_order;
@@ -654,7 +660,7 @@ begin
     select o.*
     from public.orders o
     where o.status = 'dispatched'
-      and coalesce(o.dispatched_at, o.updated_at) <= now() - make_interval(hours => greatest(1, p_hours))
+      and coalesce(o.dispatched_at, o.updated_at) <= now() - make_interval(hours => greatest(2, coalesce(o.delivery_window_hours, p_hours, 48)))
       and not exists (
         select 1
         from public.order_events e

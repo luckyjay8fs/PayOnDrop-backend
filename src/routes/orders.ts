@@ -1,8 +1,11 @@
 import { Router, type Request, type Response } from "express";
 import { getBackendEnv } from "../config/env.js";
 import {
+  clampDeliveryWindowHours,
+  formatDeliveryDuration,
   formatOrderNumber,
   generateShortCode,
+  getGracePeriodHours,
   normalizeKenyanPhone,
 } from "../lib/escrow.js";
 import { calculateServerOrderAmounts } from "../lib/fees.js";
@@ -28,6 +31,7 @@ interface CreateOrderBody {
   delivery_fee?: number;
   delivery_fee_kes?: number;
   fee_payer?: FeePayer;
+  delivery_window_hours?: number;
   compliance_attested?: boolean;
 }
 
@@ -146,6 +150,10 @@ async function handleCreateOrder(req: Request, res: Response) {
 
     // Strictly compute platform_fee (0.8% of grand items total) and gateway_fee on the server
     const amounts = calculateServerOrderAmounts(itemPrice, deliveryFee);
+    const deliveryWindowHours = clampDeliveryWindowHours(
+      body.delivery_window_hours
+    );
+    const gracePeriodHours = getGracePeriodHours(deliveryWindowHours);
 
     let insertedOrder: Order | null = null;
     let lastError: string | null = null;
@@ -166,6 +174,8 @@ async function handleCreateOrder(req: Request, res: Response) {
           platform_fee: amounts.platformFeeKes,
           gateway_fee: amounts.gatewayFeeKes,
           fee_payer: feePayer,
+          delivery_window_hours: deliveryWindowHours,
+          grace_period_hours: gracePeriodHours,
           status: "link_sent",
         })
         .select()
@@ -308,9 +318,15 @@ ordersRouter.post("/dispatch", async (req, res) => {
 
     const orderNo = formatOrderNumber(typedOrder.short_code);
     const orderUrl = `${env.frontendUrl.replace(/\/$/, "")}/p/${typedOrder.short_code}`;
-    const deadline48h = new Date(
+    const windowHours = clampDeliveryWindowHours(
+      typedOrder.delivery_window_hours
+    );
+    const graceHours =
+      typedOrder.grace_period_hours ?? getGracePeriodHours(windowHours);
+    const windowLabel = formatDeliveryDuration(windowHours);
+    const deadlineDelivery = new Date(
       new Date(typedOrder.dispatched_at ?? dispatchedIso).getTime() +
-        48 * 60 * 60 * 1000
+        windowHours * 60 * 60 * 1000
     ).toUTCString();
 
     const buyerEmail =
@@ -320,15 +336,15 @@ ordersRouter.post("/dispatch", async (req, res) => {
     if (typedOrder.buyer_phone) {
       await sendSms(
         typedOrder.buyer_phone,
-        `PayOnDrop: Order ${orderNo} (${typedOrder.item_name}) has been dispatched! 48h delivery window ends ${deadline48h}. Track live timer or report non-delivery: ${orderUrl}`
+        `PayOnDrop: Order ${orderNo} (${typedOrder.item_name}) has been dispatched! ${windowLabel} delivery window ends ${deadlineDelivery}. Track live timer or report non-delivery: ${orderUrl}`
       );
     }
 
     if (buyerEmail) {
       await sendEmail({
         to: buyerEmail,
-        subject: `Order Dispatched — 48-Hour Delivery Window Started (${orderNo})`,
-        text: `PayOnDrop: Your Order ${orderNo} (${typedOrder.item_name}) has been dispatched.\n\n48-Hour Delivery Window Deadline: ${deadline48h}\nLive 48h Countdown & Order Page: ${orderUrl}\n\nInspect your order upon arrival before sharing your 5-digit Release PIN. If your order has not arrived before the 48 hours end, tap "Order Not Delivered" on your order page to start a 12-hour seller grace period (which triggers an automatic refund if still undelivered).`,
+        subject: `Order Dispatched — ${windowLabel} Delivery Window Started (${orderNo})`,
+        text: `PayOnDrop: Your Order ${orderNo} (${typedOrder.item_name}) has been dispatched.\n\nEstimated Delivery Window (${windowLabel}) Deadline: ${deadlineDelivery}\nLive Countdown & Order Page: ${orderUrl}\n\nInspect your order upon arrival before sharing your 5-digit Release PIN. If your order has not arrived before the ${windowLabel} window ends, tap "Order Not Delivered" on your order page to start a ${graceHours}-hour seller grace period (which triggers an automatic refund if still undelivered).`,
       });
     }
 
@@ -340,7 +356,9 @@ ordersRouter.post("/dispatch", async (req, res) => {
         order_number: orderNo,
         buyer_phone: typedOrder.buyer_phone,
         buyer_email: buyerEmail,
-        delivery_window_ends_at: deadline48h,
+        delivery_window_hours: windowHours,
+        grace_period_hours: graceHours,
+        delivery_window_ends_at: deadlineDelivery,
       },
     });
 
@@ -702,12 +720,15 @@ ordersRouter.post("/not-received", async (req, res) => {
     const typedOrder = updatedOrder as Order;
     const orderNo = formatOrderNumber(typedOrder.short_code);
     const orderUrl = `${env.frontendUrl.replace(/\/$/, "")}/p/${typedOrder.short_code}`;
+    const graceHours =
+      typedOrder.grace_period_hours ??
+      getGracePeriodHours(typedOrder.delivery_window_hours);
     const graceDeadline = new Date(
       typedOrder.grace_expires_at
         ? new Date(typedOrder.grace_expires_at).getTime()
-        : Date.now() + 12 * 60 * 60 * 1000
+        : Date.now() + graceHours * 60 * 60 * 1000
     ).toUTCString();
-    const sellerAlert = `PayOnDrop: Buyer reported Order ${orderNo} not delivered. Complete delivery within the 12-hour grace period (before ${graceDeadline}) or the order will auto-refund.`;
+    const sellerAlert = `PayOnDrop: Buyer reported Order ${orderNo} not delivered. Complete delivery within the ${graceHours}-hour grace period (before ${graceDeadline}) or the order will auto-refund.`;
 
     const serviceClient = createServiceRoleClient();
     const { data: sellerProfile } = await serviceClient
@@ -731,7 +752,7 @@ ordersRouter.post("/not-received", async (req, res) => {
     if (typedOrder.buyer_phone) {
       await sendSms(
         typedOrder.buyer_phone,
-        `PayOnDrop: 12-hour grace period started for Order ${orderNo} (ends ${graceDeadline}). If still undelivered, you will receive an automatic refund. Track: ${orderUrl}`
+        `PayOnDrop: ${graceHours}-hour grace period started for Order ${orderNo} (ends ${graceDeadline}). If still undelivered, you will receive an automatic refund. Track: ${orderUrl}`
       );
     }
 
@@ -744,7 +765,7 @@ ordersRouter.post("/not-received", async (req, res) => {
     if (sellerEmail) {
       await sendEmail({
         to: sellerEmail,
-        subject: `Action Required: Order ${orderNo} Not Delivered (12h Grace)`,
+        subject: `Action Required: Order ${orderNo} Not Delivered (${graceHours}h Grace)`,
         text: `${sellerAlert}\n\nOrder Link: ${orderUrl}`,
       });
     }
@@ -752,8 +773,8 @@ ordersRouter.post("/not-received", async (req, res) => {
     if (buyerEmail) {
       await sendEmail({
         to: buyerEmail,
-        subject: `12-Hour Seller Grace Period Started — Order ${orderNo}`,
-        text: `PayOnDrop: You reported Order ${orderNo} (${typedOrder.item_name}) as not delivered. Auto-release is paused and the seller has a 12-hour grace period (ending ${graceDeadline}) to complete delivery.\n\nLive 12h Countdown & Order Page: ${orderUrl}\n\nIf the seller does not complete delivery before the grace period expires, your Item Price + Delivery Fee will be refunded automatically to your original payment method.`,
+        subject: `${graceHours}-Hour Seller Grace Period Started — Order ${orderNo}`,
+        text: `PayOnDrop: You reported Order ${orderNo} (${typedOrder.item_name}) as not delivered. Auto-release is paused and the seller has a ${graceHours}-hour grace period (ending ${graceDeadline}) to complete delivery.\n\nLive ${graceHours}h Countdown & Order Page: ${orderUrl}\n\nIf the seller does not complete delivery before the grace period expires, your Item Price + Delivery Fee will be refunded automatically to your original payment method.`,
       });
     }
 
