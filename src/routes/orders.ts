@@ -28,6 +28,7 @@ interface CreateOrderBody {
   delivery_fee?: number;
   delivery_fee_kes?: number;
   fee_payer?: FeePayer;
+  compliance_attested?: boolean;
 }
 
 async function handleCreateOrder(req: Request, res: Response) {
@@ -135,6 +136,14 @@ async function handleCreateOrder(req: Request, res: Response) {
       }
     }
 
+    if (itemImages.length === 0) {
+      res.status(400).json({
+        error:
+          "At least one clear photo of the item is required to create an escrow link.",
+      });
+      return;
+    }
+
     // Strictly compute platform_fee (0.8% of grand items total) and gateway_fee on the server
     const amounts = calculateServerOrderAmounts(itemPrice, deliveryFee);
 
@@ -180,6 +189,17 @@ async function handleCreateOrder(req: Request, res: Response) {
       });
       return;
     }
+
+    await supabase.rpc("log_order_event", {
+      p_order_id: insertedOrder.id,
+      p_event_type: "order_created",
+      p_metadata: {
+        short_code: insertedOrder.short_code,
+        order_number: formatOrderNumber(insertedOrder.short_code),
+        photo_count: itemImages.length,
+        compliance_attested: Boolean(body.compliance_attested),
+      },
+    });
 
     const shareUrl = `/p/${insertedOrder.short_code}`;
     const shareFullUrl = `${env.frontendUrl.replace(/\/$/, "")}${shareUrl}`;
@@ -496,12 +516,18 @@ ordersRouter.post("/reject", async (req, res) => {
       !env.kopoKopoClientSecret;
 
     let refundGatewayRef: string | null = null;
+    const refundCurrency = finalOrder.payment_currency ?? "KES";
+    const refundFxRate = Number(finalOrder.fx_rate ?? 1) || 1;
+    const refundPaymentAmount =
+      refundCurrency === "KES"
+        ? refundAmount
+        : Number((refundAmount * refundFxRate).toFixed(2));
 
     if (refundAmount > 0) {
       if (useMock) {
         refundGatewayRef = `K2REFUNDMOCK-${finalOrder.short_code.toUpperCase()}`;
         console.log(
-          `[MOCK REFUND] Refunded KES ${refundAmount} to original ${paymentMethod}`
+          `[MOCK REFUND] Refunded ${refundCurrency} ${refundPaymentAmount} (KES ${refundAmount}) to original ${paymentMethod}`
         );
       } else {
         // Kopo Kopo Reversal / B2C outbound refund to original payment method
@@ -565,6 +591,9 @@ ordersRouter.post("/reject", async (req, res) => {
           payment_reference: paymentReference,
           buyer_phone: finalOrder.buyer_phone,
           refund_amount: refundAmount,
+          refund_currency: refundCurrency,
+          refund_payment_amount: refundPaymentAmount,
+          fx_rate: refundFxRate,
           refund_gateway_ref: refundGatewayRef,
           resolution_preference: resolutionPreference,
         },

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { getBackendEnv } from "../config/env.js";
+import { convertKesToCurrency } from "../lib/currency.js";
 import {
   calculateKopoKopoCollectionFee,
   formatOrderNumber,
@@ -16,6 +17,7 @@ interface StkPushBody {
   short_code?: string;
   buyer_phone?: string;
   payment_method?: PaymentMethod;
+  payment_currency?: string;
   cardholder_name?: string;
   buyer_email?: string;
 }
@@ -89,6 +91,10 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
       Number(typedOrder.delivery_fee) +
       Number(typedOrder.gateway_fee) +
       Number(typedOrder.platform_fee);
+    const quote =
+      paymentMethod === "card"
+        ? convertKesToCurrency(checkoutTotalKes, body.payment_currency)
+        : { currency: "KES", amount: checkoutTotalKes, fxRate: 1 };
 
     if (paymentMethod === "card") {
       if (!body.cardholder_name?.trim() || !body.buyer_email?.trim()) {
@@ -197,6 +203,9 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
         p_gateway_fee: Number(typedOrder.gateway_fee),
         p_payment_method: paymentMethod,
         p_payment_reference: kopoKopoRef,
+        p_payment_currency: quote.currency,
+        p_payment_amount: quote.amount,
+        p_fx_rate: quote.fxRate,
       }
     );
 
@@ -376,6 +385,10 @@ paymentsRouter.post(
       const deliveryFeeKes = Math.max(0, Number(typedOrder.delivery_fee));
       const extraGatewayFee = calculateKopoKopoCollectionFee(deliveryFeeKes);
       const totalReplacementCharge = deliveryFeeKes + extraGatewayFee;
+      const replacementQuote =
+        paymentMethod === "card"
+          ? convertKesToCurrency(totalReplacementCharge, body.payment_currency)
+          : { currency: "KES", amount: totalReplacementCharge, fxRate: 1 };
 
       const useMock =
         env.useMockGateway ||
@@ -452,6 +465,9 @@ paymentsRouter.post(
           p_payment_method: paymentMethod,
           p_payment_reference: kopoKopoRef,
           p_gateway_fee: extraGatewayFee,
+          p_payment_currency: replacementQuote.currency,
+          p_payment_amount: replacementQuote.amount,
+          p_fx_rate: replacementQuote.fxRate,
         }
       );
 

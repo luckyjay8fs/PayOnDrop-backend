@@ -55,6 +55,9 @@ export interface Order {
   kopo_kopo_ref?: string | null;
   payment_method?: PaymentMethod;
   payment_reference?: string | null;
+  payment_currency?: string | null;
+  payment_amount?: number | null;
+  fx_rate?: number | null;
   rejection_reason?: string | null;
   grace_expires_at?: string | null;
   dispatched_at?: string | null;

@@ -63,6 +63,9 @@ create table if not exists public.orders (
   kopo_kopo_ref text,
   payment_method text not null default 'mpesa' check (payment_method in ('mpesa', 'airtel_money', 'card')),
   payment_reference text,
+  payment_currency text not null default 'KES',
+  payment_amount numeric(12, 2),
+  fx_rate numeric(12, 6),
   rejection_reason text,
   grace_expires_at timestamptz,
   dispatched_at timestamptz,
@@ -257,7 +260,10 @@ create or replace function public.pay_order(
   p_kopo_kopo_ref text default null,
   p_gateway_fee numeric default 0,
   p_payment_method text default 'mpesa',
-  p_payment_reference text default null
+  p_payment_reference text default null,
+  p_payment_currency text default 'KES',
+  p_payment_amount numeric default null,
+  p_fx_rate numeric default 1
 )
 returns public.orders
 language plpgsql
@@ -270,6 +276,7 @@ declare
     when p_payment_method in ('mpesa', 'airtel_money', 'card') then p_payment_method
     else 'mpesa'
   end;
+  v_currency text := upper(coalesce(nullif(trim(p_payment_currency), ''), 'KES'));
 begin
   if p_buyer_phone !~ '^254[71][0-9]{8}$' then
     raise exception 'Invalid Kenyan phone number. Expected format 2547XXXXXXXX or 2541XXXXXXXX.';
@@ -284,6 +291,9 @@ begin
     kopo_kopo_ref = coalesce(p_kopo_kopo_ref, kopo_kopo_ref),
     payment_method = v_method,
     payment_reference = coalesce(p_payment_reference, p_kopo_kopo_ref, payment_reference),
+    payment_currency = v_currency,
+    payment_amount = coalesce(p_payment_amount, payment_amount),
+    fx_rate = coalesce(p_fx_rate, fx_rate, 1),
     gateway_fee = greatest(0, coalesce(p_gateway_fee, 0))
   where short_code = p_short_code
     and status in ('requested', 'link_sent')
@@ -761,7 +771,10 @@ create or replace function public.pay_replacement_delivery(
   p_pin_hash text,
   p_payment_method text default 'mpesa',
   p_payment_reference text default null,
-  p_gateway_fee numeric default 0
+  p_gateway_fee numeric default 0,
+  p_payment_currency text default 'KES',
+  p_payment_amount numeric default null,
+  p_fx_rate numeric default 1
 )
 returns public.orders
 language plpgsql
@@ -774,6 +787,7 @@ declare
     when p_payment_method in ('mpesa', 'airtel_money', 'card') then p_payment_method
     else 'mpesa'
   end;
+  v_currency text := upper(coalesce(nullif(trim(p_payment_currency), ''), 'KES'));
 begin
   if p_buyer_phone !~ '^254[71][0-9]{8}$' then
     raise exception 'Invalid Kenyan phone number. Expected format 2547XXXXXXXX or 2541XXXXXXXX.';
@@ -789,6 +803,9 @@ begin
     kopo_kopo_ref = coalesce(p_payment_reference, kopo_kopo_ref),
     payment_method = v_method,
     payment_reference = coalesce(p_payment_reference, payment_reference),
+    payment_currency = v_currency,
+    payment_amount = coalesce(p_payment_amount, payment_amount),
+    fx_rate = coalesce(p_fx_rate, fx_rate, 1),
     gateway_fee = gateway_fee + greatest(0, coalesce(p_gateway_fee, 0))
   where short_code = p_short_code
     and status = 'replacement_pending'
@@ -815,12 +832,12 @@ begin
 end;
 $$;
 
-grant execute on function public.pay_order(text, text, text, text, numeric, text, text) to anon, authenticated;
+grant execute on function public.pay_order(text, text, text, text, numeric, text, text, text, numeric, numeric) to anon, authenticated;
 grant execute on function public.record_failed_pin_attempt(text, text) to anon, authenticated;
 grant execute on function public.complete_order_with_pin(text, text) to anon, authenticated;
 grant execute on function public.reject_order_at_gate(text, uuid, text) to anon, authenticated;
 grant execute on function public.request_replacement_on_delivery(text, text) to anon, authenticated;
-grant execute on function public.pay_replacement_delivery(text, text, text, text, text, numeric) to anon, authenticated;
+grant execute on function public.pay_replacement_delivery(text, text, text, text, text, numeric, text, numeric, numeric) to anon, authenticated;
 grant execute on function public.request_wallet_withdrawal(numeric) to authenticated;
 grant execute on function public.admin_sweep_platform_revenue(numeric) to authenticated;
 grant execute on function public.auto_release_stale_orders(integer) to anon, authenticated;
