@@ -38,6 +38,7 @@ export interface Order {
   seller_id: string;
   buyer_id?: string | null;
   buyer_phone: string | null;
+  buyer_email?: string | null;
   rider_phone: string | null;
   item_name: string;
   item_description?: string | null;

@@ -221,14 +221,16 @@ ordersRouter.post("/dispatch", async (req, res) => {
       return;
     }
 
-    const { order_id, rider_phone } = (req.body ?? {}) as {
+    const { order_id, rider_phone, buyer_email } = (req.body ?? {}) as {
       order_id?: string;
       rider_phone?: string;
+      buyer_email?: string;
     };
     const orderId = order_id?.trim();
     const normalizedRiderPhone = rider_phone
       ? normalizeKenyanPhone(rider_phone)
       : null;
+    const trimmedBuyerEmail = buyer_email?.trim() || null;
 
     if (!orderId) {
       res.status(400).json({ error: "Missing order_id." });
@@ -238,18 +240,20 @@ ordersRouter.post("/dispatch", async (req, res) => {
     if (!normalizedRiderPhone) {
       res.status(400).json({
         error:
-          "Invalid rider phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
+          "Invalid delivery contact phone number. Use 2547XXXXXXXX or 07XXXXXXXX.",
       });
       return;
     }
 
+    const dispatchedIso = new Date().toISOString();
     const supabase = createSupabaseClient(token);
     const { data: updatedOrder, error: updateError } = await supabase
       .from("orders")
       .update({
         rider_phone: normalizedRiderPhone,
         status: "dispatched",
-        dispatched_at: new Date().toISOString(),
+        dispatched_at: dispatchedIso,
+        ...(trimmedBuyerEmail ? { buyer_email: trimmedBuyerEmail } : {}),
       })
       .eq("id", orderId)
       .eq("status", "paid_held")
@@ -280,6 +284,44 @@ ordersRouter.post("/dispatch", async (req, res) => {
       itemName: typedOrder.item_name,
       shortCode: typedOrder.short_code,
       verifyUrl,
+    });
+
+    const orderNo = formatOrderNumber(typedOrder.short_code);
+    const orderUrl = `${env.frontendUrl.replace(/\/$/, "")}/p/${typedOrder.short_code}`;
+    const deadline48h = new Date(
+      new Date(typedOrder.dispatched_at ?? dispatchedIso).getTime() +
+        48 * 60 * 60 * 1000
+    ).toUTCString();
+
+    const buyerEmail =
+      typedOrder.buyer_email?.trim() ||
+      (await resolveRegisteredUserEmail(typedOrder.buyer_id));
+
+    if (typedOrder.buyer_phone) {
+      await sendSms(
+        typedOrder.buyer_phone,
+        `PayOnDrop: Order ${orderNo} (${typedOrder.item_name}) has been dispatched! 48h delivery window ends ${deadline48h}. Track live timer or report non-delivery: ${orderUrl}`
+      );
+    }
+
+    if (buyerEmail) {
+      await sendEmail({
+        to: buyerEmail,
+        subject: `Order Dispatched — 48-Hour Delivery Window Started (${orderNo})`,
+        text: `PayOnDrop: Your Order ${orderNo} (${typedOrder.item_name}) has been dispatched.\n\n48-Hour Delivery Window Deadline: ${deadline48h}\nLive 48h Countdown & Order Page: ${orderUrl}\n\nInspect your order upon arrival before sharing your 4-digit Release PIN. If your order has not arrived before the 48 hours end, tap "Order Not Delivered" on your order page to start a 12-hour seller grace period (which triggers an automatic refund if still undelivered).`,
+      });
+    }
+
+    const serviceClient = createServiceRoleClient();
+    await serviceClient.rpc("log_order_event", {
+      p_order_id: typedOrder.id,
+      p_event_type: "buyer_notified_dispatched",
+      p_metadata: {
+        order_number: orderNo,
+        buyer_phone: typedOrder.buyer_phone,
+        buyer_email: buyerEmail,
+        delivery_window_ends_at: deadline48h,
+      },
     });
 
     res.json({
@@ -629,7 +671,14 @@ ordersRouter.post("/not-received", async (req, res) => {
     }
 
     const typedOrder = updatedOrder as Order;
-    const sellerAlert = `PayOnDrop: Buyer reported Order #${typedOrder.short_code} not delivered. Complete delivery within 12 hours or the order will auto-refund.`;
+    const orderNo = formatOrderNumber(typedOrder.short_code);
+    const orderUrl = `${env.frontendUrl.replace(/\/$/, "")}/p/${typedOrder.short_code}`;
+    const graceDeadline = new Date(
+      typedOrder.grace_expires_at
+        ? new Date(typedOrder.grace_expires_at).getTime()
+        : Date.now() + 12 * 60 * 60 * 1000
+    ).toUTCString();
+    const sellerAlert = `PayOnDrop: Buyer reported Order ${orderNo} not delivered. Complete delivery within the 12-hour grace period (before ${graceDeadline}) or the order will auto-refund.`;
 
     const serviceClient = createServiceRoleClient();
     const { data: sellerProfile } = await serviceClient
@@ -650,17 +699,24 @@ ordersRouter.post("/not-received", async (req, res) => {
       await sendSms(sellerPhone, sellerAlert);
     }
 
-    const orderNo = formatOrderNumber(typedOrder.short_code);
-    const [sellerEmail, buyerEmail] = await Promise.all([
+    if (typedOrder.buyer_phone) {
+      await sendSms(
+        typedOrder.buyer_phone,
+        `PayOnDrop: 12-hour grace period started for Order ${orderNo} (ends ${graceDeadline}). If still undelivered, you will receive an automatic refund. Track: ${orderUrl}`
+      );
+    }
+
+    const [sellerEmail, registeredBuyerEmail] = await Promise.all([
       resolveRegisteredUserEmail(typedOrder.seller_id),
       resolveRegisteredUserEmail(typedOrder.buyer_id),
     ]);
+    const buyerEmail = typedOrder.buyer_email?.trim() || registeredBuyerEmail;
 
     if (sellerEmail) {
       await sendEmail({
         to: sellerEmail,
         subject: `Action Required: Order ${orderNo} Not Delivered (12h Grace)`,
-        text: sellerAlert,
+        text: `${sellerAlert}\n\nOrder Link: ${orderUrl}`,
       });
     }
 
@@ -668,7 +724,7 @@ ordersRouter.post("/not-received", async (req, res) => {
       await sendEmail({
         to: buyerEmail,
         subject: `12-Hour Seller Grace Period Started — Order ${orderNo}`,
-        text: `PayOnDrop: You reported Order ${orderNo} (${typedOrder.item_name}) as not delivered. Auto-release is paused for 12 hours. If the seller does not complete delivery within 12 hours, your Item Price + Delivery Fee will be refunded automatically to your original payment method.`,
+        text: `PayOnDrop: You reported Order ${orderNo} (${typedOrder.item_name}) as not delivered. Auto-release is paused and the seller has a 12-hour grace period (ending ${graceDeadline}) to complete delivery.\n\nLive 12h Countdown & Order Page: ${orderUrl}\n\nIf the seller does not complete delivery before the grace period expires, your Item Price + Delivery Fee will be refunded automatically to your original payment method.`,
       });
     }
 

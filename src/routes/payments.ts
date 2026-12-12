@@ -249,6 +249,14 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
     ]);
     const buyerEmail = body.buyer_email?.trim() || registeredBuyerEmail;
 
+    if (buyerEmail && buyerEmail !== finalOrder.buyer_email) {
+      await supabase
+        .from("orders")
+        .update({ buyer_email: buyerEmail })
+        .eq("id", finalOrder.id);
+      finalOrder.buyer_email = buyerEmail;
+    }
+
     if (sellerEmail) {
       await sendEmail({
         to: sellerEmail,

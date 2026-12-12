@@ -33,6 +33,7 @@ create table if not exists public.orders (
   seller_id uuid not null references auth.users(id) on delete cascade,
   buyer_id uuid references auth.users(id) on delete set null,
   buyer_phone text,
+  buyer_email text,
   rider_phone text,
   item_name text not null,
   item_description text,
