@@ -1,5 +1,7 @@
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { getBackendEnv } from "../config/env.js";
+
+let cachedServiceRoleClient: SupabaseClient | null = null;
 
 export function createSupabaseClient(accessToken?: string) {
   const { supabaseUrl, supabaseAnonKey, isSupabaseConfigured } = getBackendEnv();
@@ -17,7 +19,10 @@ export function createSupabaseClient(accessToken?: string) {
   });
 }
 
-export function createServiceRoleClient() {
+export function createServiceRoleClient(): SupabaseClient {
+  if (cachedServiceRoleClient) {
+    return cachedServiceRoleClient;
+  }
   const {
     supabaseUrl,
     supabaseAnonKey,
@@ -27,10 +32,15 @@ export function createServiceRoleClient() {
   if (!isSupabaseConfigured) {
     throw new Error("Supabase is not configured.");
   }
-  return createClient(supabaseUrl, supabaseServiceRoleKey || supabaseAnonKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-  });
+  cachedServiceRoleClient = createClient(
+    supabaseUrl,
+    supabaseServiceRoleKey || supabaseAnonKey,
+    {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    }
+  );
+  return cachedServiceRoleClient;
 }

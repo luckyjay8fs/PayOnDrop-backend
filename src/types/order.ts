@@ -61,6 +61,7 @@ export interface Order {
   rejection_reason?: string | null;
   delivery_window_hours?: number | null;
   grace_period_hours?: number | null;
+  delivery_deadline_at?: string | null;
   grace_expires_at?: string | null;
   dispatched_at?: string | null;
   completed_at?: string | null;

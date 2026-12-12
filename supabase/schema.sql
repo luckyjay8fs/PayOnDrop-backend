@@ -73,6 +73,7 @@ create table if not exists public.orders (
   rejection_reason text,
   delivery_window_hours integer not null default 48 check (delivery_window_hours between 2 and 336),
   grace_period_hours integer not null default 12 check (grace_period_hours between 1 and 24),
+  delivery_deadline_at timestamptz,
   grace_expires_at timestamptz,
   dispatched_at timestamptz,
   completed_at timestamptz,
@@ -83,6 +84,9 @@ create table if not exists public.orders (
 create index if not exists orders_seller_id_idx on public.orders (seller_id, created_at desc);
 create index if not exists orders_short_code_idx on public.orders (short_code);
 create index if not exists orders_status_idx on public.orders (status);
+create index if not exists idx_orders_dispatched_deadline on public.orders (delivery_deadline_at) where status = 'dispatched';
+create index if not exists idx_orders_not_received_grace on public.orders (grace_expires_at) where status = 'not_received';
+create index if not exists idx_orders_seller_status on public.orders (seller_id, status, created_at desc);
 
 -- 4. Virtual Wallet Transactions Ledger
 create table if not exists public.wallet_transactions (
@@ -106,6 +110,7 @@ create table if not exists public.wallet_transactions (
     payout_channel is null or payout_channel in ('mpesa', 'airtel_money', 'card_bank')
   ),
   payout_destination text,
+  idempotency_key text unique,
   created_at timestamptz not null default now()
 );
 
@@ -123,6 +128,19 @@ create table if not exists public.order_events (
 
 create index if not exists order_events_order_id_idx on public.order_events (order_id, created_at desc);
 
+-- 5b. Payment Webhooks Idempotency Log (prevents duplicate webhook retries)
+create table if not exists public.payment_webhooks (
+  id uuid primary key default gen_random_uuid(),
+  idempotency_key text unique not null,
+  provider text not null default 'kopokopo',
+  event_type text not null,
+  order_id uuid references public.orders(id) on delete set null,
+  payload jsonb not null default '{}'::jsonb,
+  processed_at timestamptz not null default now()
+);
+
+alter table public.payment_webhooks enable row level security;
+
 -- Automatically keep updated_at fresh and stamp order lifecycle timestamps
 create or replace function public.set_updated_at()
 returns trigger
@@ -133,6 +151,10 @@ begin
   if tg_table_name = 'orders' then
     if new.status = 'dispatched' and (old is null or old.status is distinct from 'dispatched') then
       new.dispatched_at = coalesce(new.dispatched_at, now());
+      new.delivery_deadline_at = coalesce(
+        new.delivery_deadline_at,
+        new.dispatched_at + make_interval(hours => greatest(2, coalesce(new.delivery_window_hours, 48)))
+      );
     end if;
     if new.status = 'completed' and (old is null or old.status is distinct from 'completed') then
       new.completed_at = coalesce(new.completed_at, now());
@@ -367,6 +389,19 @@ declare
   v_seller_credit numeric(12, 2);
   v_seller_fee numeric(12, 2);
 begin
+  select *
+  into v_order
+  from public.orders
+  where short_code = p_short_code
+  for update;
+
+  if not found
+     or v_order.status not in ('dispatched', 'not_received')
+     or (v_order.status = 'not_received' and v_order.grace_expires_at is not null and v_order.grace_expires_at <= now())
+     or v_order.pin_attempts >= 3 then
+    raise exception 'Order not found, not dispatched, or max PIN attempts exceeded.';
+  end if;
+
   update public.orders
   set
     status = 'completed',
@@ -374,15 +409,8 @@ begin
     pin_hash = null,
     rider_phone = coalesce(rider_phone, p_rider_phone),
     pin_attempts = pin_attempts + 1
-  where short_code = p_short_code
-    and status in ('dispatched', 'not_received')
-    and (status = 'dispatched' or grace_expires_at is null or grace_expires_at > now())
-    and pin_attempts < 3
+  where id = v_order.id
   returning * into v_order;
-
-  if not found then
-    raise exception 'Order not found, not dispatched, or max PIN attempts exceeded.';
-  end if;
 
   v_seller_credit := greatest(0, v_order.item_price + v_order.delivery_fee);
 
@@ -390,16 +418,18 @@ begin
   set wallet_balance = wallet_balance + v_seller_credit
   where id = v_order.seller_id;
 
-  insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-  values (v_order.seller_id, v_order.id, 'escrow_release', v_seller_credit, 'completed');
+  insert into public.wallet_transactions (user_id, order_id, type, amount, status, idempotency_key)
+  values (v_order.seller_id, v_order.id, 'escrow_release', v_seller_credit, 'completed', 'escrow_release:' || v_order.id::text)
+  on conflict (idempotency_key) do nothing;
 
   if v_order.platform_fee > 0 then
     update public.platform_ledger
     set platform_revenue_balance = platform_revenue_balance + v_order.platform_fee
     where id = 1;
 
-    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-    values (null, v_order.id, 'platform_fee', v_order.platform_fee, 'completed');
+    insert into public.wallet_transactions (user_id, order_id, type, amount, status, idempotency_key)
+    values (null, v_order.id, 'platform_fee', v_order.platform_fee, 'completed', 'platform_fee:' || v_order.id::text)
+    on conflict (idempotency_key) do nothing;
   end if;
 
   insert into public.order_events (order_id, event_type, metadata)
@@ -415,6 +445,15 @@ begin
 
   return v_order;
 end;
+$$;
+
+create or replace function public.complete_order_escrow(p_short_code text, p_rider_phone text default null)
+returns public.orders
+language sql
+security definer
+set search_path = public
+as $$
+  select public.complete_order_with_pin(p_short_code, p_rider_phone);
 $$;
 
 -- Controlled RPC: Buyer rejects item at gate (dispatched -> rejected, buyer gets item_price, seller gets delivery_fee, platform_fee = 0)
@@ -438,26 +477,32 @@ begin
     raise exception 'A reason for rejection (at least 3 characters) is required before refunding.';
   end if;
 
+  select *
+  into v_order
+  from public.orders
+  where short_code = p_short_code
+  for update;
+
+  if not found or v_order.status not in ('paid_held', 'dispatched') then
+    raise exception 'Order not found or cannot be rejected in its current state.';
+  end if;
+
   update public.orders
   set
     status = 'rejected',
     pin_hash = null,
     rejection_reason = v_reason
-  where short_code = p_short_code
-    and status in ('paid_held', 'dispatched')
+  where id = v_order.id
   returning * into v_order;
-
-  if not found then
-    raise exception 'Order not found or cannot be rejected in its current state.';
-  end if;
 
   if v_order.platform_fee > 0 then
     update public.platform_ledger
     set platform_revenue_balance = platform_revenue_balance + v_order.platform_fee
     where id = 1;
 
-    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-    values (null, v_order.id, 'platform_fee', v_order.platform_fee, 'completed');
+    insert into public.wallet_transactions (user_id, order_id, type, amount, status, idempotency_key)
+    values (null, v_order.id, 'platform_fee', v_order.platform_fee, 'completed', 'platform_fee:' || v_order.id::text)
+    on conflict (idempotency_key) do nothing;
   end if;
 
   if v_order.delivery_fee > 0 then
@@ -465,8 +510,9 @@ begin
     set wallet_balance = wallet_balance + v_order.delivery_fee
     where id = v_order.seller_id;
 
-    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-    values (v_order.seller_id, v_order.id, 'delivery_compensation', v_order.delivery_fee, 'completed');
+    insert into public.wallet_transactions (user_id, order_id, type, amount, status, idempotency_key)
+    values (v_order.seller_id, v_order.id, 'delivery_compensation', v_order.delivery_fee, 'completed', 'delivery_compensation:' || v_order.id::text)
+    on conflict (idempotency_key) do nothing;
   end if;
 
   v_buyer_id := coalesce(
@@ -483,7 +529,8 @@ begin
       amount,
       status,
       payout_channel,
-      payout_destination
+      payout_destination,
+      idempotency_key
     )
     values (
       v_buyer_id,
@@ -496,8 +543,10 @@ begin
         when v_order.payment_method = 'airtel_money' then 'airtel_money'
         else 'mpesa'
       end,
-      coalesce(v_order.payment_reference, v_order.buyer_phone)
-    );
+      coalesce(v_order.payment_reference, v_order.buyer_phone),
+      'refund_to_original_method:' || v_order.id::text
+    )
+    on conflict (idempotency_key) do nothing;
   end if;
 
   insert into public.order_events (order_id, event_type, metadata)
@@ -519,8 +568,24 @@ begin
 end;
 $$;
 
--- Controlled RPC: On-demand wallet withdrawal request (min KES 100)
-create or replace function public.request_wallet_withdrawal(p_amount numeric)
+create or replace function public.reject_order_escrow(
+  p_short_code text,
+  p_buyer_user_id uuid default null,
+  p_rejection_reason text default null
+)
+returns public.orders
+language sql
+security definer
+set search_path = public
+as $$
+  select public.reject_order_at_gate(p_short_code, p_buyer_user_id, p_rejection_reason);
+$$;
+
+-- Controlled RPC: On-demand wallet withdrawal request (min KES 100) with FOR UPDATE row lock
+create or replace function public.withdraw_seller_wallet(
+  p_amount numeric,
+  p_idempotency_key text default null
+)
 returns public.wallet_transactions
 language plpgsql
 security definer
@@ -528,6 +593,7 @@ set search_path = public
 as $$
 declare
   v_user_id uuid := auth.uid();
+  v_balance numeric(12, 2);
   v_tx public.wallet_transactions;
 begin
   if v_user_id is null then
@@ -538,21 +604,45 @@ begin
     raise exception 'Minimum withdrawal amount is KES 100.';
   end if;
 
-  update public.profiles
-  set wallet_balance = wallet_balance - p_amount
-  where id = v_user_id
-    and wallet_balance >= p_amount;
+  if p_idempotency_key is not null then
+    select * into v_tx
+    from public.wallet_transactions
+    where idempotency_key = p_idempotency_key
+      and user_id = v_user_id;
+    if found then
+      return v_tx;
+    end if;
+  end if;
 
-  if not found then
+  select wallet_balance
+  into v_balance
+  from public.profiles
+  where id = v_user_id
+  for update;
+
+  if not found or v_balance < p_amount then
     raise exception 'Insufficient wallet balance.';
   end if;
 
-  insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-  values (v_user_id, null, 'withdrawal', p_amount, 'completed')
+  update public.profiles
+  set wallet_balance = wallet_balance - p_amount
+  where id = v_user_id;
+
+  insert into public.wallet_transactions (user_id, order_id, type, amount, status, idempotency_key)
+  values (v_user_id, null, 'withdrawal', p_amount, 'completed', p_idempotency_key)
   returning * into v_tx;
 
   return v_tx;
 end;
+$$;
+
+create or replace function public.request_wallet_withdrawal(p_amount numeric)
+returns public.wallet_transactions
+language sql
+security definer
+set search_path = public
+as $$
+  select public.withdraw_seller_wallet(p_amount, null);
 $$;
 
 -- Controlled RPC: Admin sweeps platform_revenue_balance with KES 0 transfer fee
@@ -660,7 +750,10 @@ begin
     select o.*
     from public.orders o
     where o.status = 'dispatched'
-      and coalesce(o.dispatched_at, o.updated_at) <= now() - make_interval(hours => greatest(2, coalesce(o.delivery_window_hours, p_hours, 48)))
+      and coalesce(
+        o.delivery_deadline_at,
+        coalesce(o.dispatched_at, o.updated_at) + make_interval(hours => greatest(2, coalesce(o.delivery_window_hours, p_hours, 48)))
+      ) <= now()
       and not exists (
         select 1
         from public.order_events e
@@ -683,16 +776,18 @@ begin
     set wallet_balance = wallet_balance + v_seller_credit
     where id = v_order.seller_id;
 
-    insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-    values (v_order.seller_id, v_order.id, 'escrow_release', v_seller_credit, 'completed');
+    insert into public.wallet_transactions (user_id, order_id, type, amount, status, idempotency_key)
+    values (v_order.seller_id, v_order.id, 'escrow_release', v_seller_credit, 'completed', 'escrow_release:' || v_order.id::text)
+    on conflict (idempotency_key) do nothing;
 
     if v_order.platform_fee > 0 then
       update public.platform_ledger
       set platform_revenue_balance = platform_revenue_balance + v_order.platform_fee
       where id = 1;
 
-      insert into public.wallet_transactions (user_id, order_id, type, amount, status)
-      values (null, v_order.id, 'platform_fee', v_order.platform_fee, 'completed');
+      insert into public.wallet_transactions (user_id, order_id, type, amount, status, idempotency_key)
+      values (null, v_order.id, 'platform_fee', v_order.platform_fee, 'completed', 'platform_fee:' || v_order.id::text)
+      on conflict (idempotency_key) do nothing;
     end if;
 
     insert into public.order_events (order_id, event_type, metadata)

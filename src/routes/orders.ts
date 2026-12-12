@@ -10,6 +10,7 @@ import {
 } from "../lib/escrow.js";
 import { calculateServerOrderAmounts } from "../lib/fees.js";
 import { MAX_PIN_ATTEMPTS, verifyPinHash } from "../lib/pin.js";
+import { createRateLimiter } from "../lib/rateLimit.js";
 import {
   createServiceRoleClient,
   createSupabaseClient,
@@ -20,6 +21,18 @@ import { resolveRegisteredUserEmail, sendEmail } from "../services/email.js";
 import type { FeePayer, Order, OrderItem } from "../types/order.js";
 
 export const ordersRouter = Router();
+
+const verifyPinRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 15,
+  keyPrefix: "verify-pin",
+});
+
+const notReceivedRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 10,
+  keyPrefix: "not-received",
+});
 
 interface CreateOrderBody {
   item_name?: string;
@@ -687,7 +700,7 @@ ordersRouter.post("/reject", async (req, res) => {
   }
 });
 
-ordersRouter.post("/not-received", async (req, res) => {
+ordersRouter.post("/not-received", notReceivedRateLimit, async (req, res) => {
   try {
     const env = getBackendEnv();
     if (!env.isSupabaseConfigured) {
@@ -792,7 +805,7 @@ ordersRouter.post("/not-received", async (req, res) => {
   }
 });
 
-ordersRouter.post("/verify-pin", async (req, res) => {
+ordersRouter.post("/verify-pin", verifyPinRateLimit, async (req, res) => {
   try {
     const env = getBackendEnv();
     if (!env.isSupabaseConfigured) {

@@ -8,6 +8,7 @@ import {
   normalizeKenyanPhone,
 } from "../lib/escrow.js";
 import { hashPin } from "../lib/pin.js";
+import { createRateLimiter } from "../lib/rateLimit.js";
 import { createSupabaseClient } from "../lib/supabase.js";
 import { sendSms } from "../services/sms.js";
 import { resolveRegisteredUserEmail, sendEmail } from "../services/email.js";
@@ -343,8 +344,14 @@ async function handleKopoKopoStkPush(req: Request, res: Response) {
   }
 }
 
-paymentsRouter.post("/kopokopo/stk-push", handleKopoKopoStkPush);
-paymentsRouter.post("/stk-push", handleKopoKopoStkPush);
+const stkPushRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 15,
+  keyPrefix: "stk-push",
+});
+
+paymentsRouter.post("/kopokopo/stk-push", stkPushRateLimit, handleKopoKopoStkPush);
+paymentsRouter.post("/stk-push", stkPushRateLimit, handleKopoKopoStkPush);
 
 paymentsRouter.post(
   "/replacement-delivery",
